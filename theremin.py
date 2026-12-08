@@ -22,6 +22,10 @@ What makes it sound like a theremin rather than a test tone:
 * Vibrato: a gentle pitch wobble (rate in Hz, depth in cents) that, like a
   player's, only fades in once a note is held and drops out while the pitch
   is sliding.
+* Note lock (experimental, off by default): the target pitch snaps to the
+  nearest note of the equal-tempered scale (A4 = 440 Hz), and glide slides
+  between notes. A little hysteresis stops it flickering between two notes
+  when the hand hovers at the boundary.
 * Reverb: the voice is convolved with a synthetic room response (decaying,
   darkening noise) and mixed back in. Partitioned FFT convolution keeps a
   multi-second tail cheap enough for real time with numpy alone.
@@ -44,6 +48,12 @@ HARMONICS = (0.45, 0.30, 0.12, 0.08, 0.05, 0.03)
 AMP_SMOOTH_MS = 10.0        # volume / on-off easing; short enough to feel instant
 VIBRATO_SETTLE_MS = 350.0   # how quickly vibrato fades back in on a held note
 VIBRATO_MOVING_SEMITONES = 0.5  # gliding farther than this = "moving", no vibrato
+# Note lock: stay on the current note until the pitch is this many semitones
+# past the halfway point to the next one, so tracking jitter at a boundary
+# doesn't make it flicker between two notes.
+NOTE_LOCK_HYSTERESIS = 0.15
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
 REVERB_BLOCK = 512          # partition size for the convolution reverb
 # Wet level relative to dry. A room boosts some pitches and cuts others, so
 # at full level a steady tone through the reverb averages ~3 dB louder than
@@ -159,6 +169,8 @@ class Theremin:
         self.vibrato_cents = 15.0     # wobble depth (+/-); 0 = off
         self.reverb_mix = 0.25        # 0 = dry .. 1 = all reverb
         self.reverb_decay_s = 1.8     # time for the tail to fall by 60 dB
+        self.lock_notes = False       # snap pitch to the nearest note
+        self._locked_midi = None      # note currently locked to (MIDI number)
         # Audio-thread state: where the voice actually is right now.
         self._phase = 0.0
         self._log_f = math.log(self.pitch)
@@ -224,7 +236,8 @@ class Theremin:
             vibrato_hz: float | None = None,
             vibrato_cents: float | None = None,
             reverb_mix: float | None = None,
-            reverb_decay_s: float | None = None) -> None:
+            reverb_decay_s: float | None = None,
+            lock_notes: bool | None = None) -> None:
         # Building a new impulse response takes a few ms; do it outside the
         # lock so the audio thread never waits on it.
         new_H = None
@@ -249,9 +262,30 @@ class Theremin:
                 self.vibrato_cents = max(0.0, min(100.0, float(vibrato_cents)))
             if reverb_mix is not None:
                 self.reverb_mix = max(0.0, min(1.0, float(reverb_mix)))
+            if lock_notes is not None:
+                self.lock_notes = bool(lock_notes)
+                self._locked_midi = None
             if new_H is not None:
                 self.reverb_decay_s = reverb_decay_s
                 self._reverb_H = new_H
+
+    def locked_note(self) -> "str | None":
+        """Name of the note the pitch is locked to, e.g. "A4", or None when
+        note lock is off."""
+        with self._lock:
+            midi = self._locked_midi if self.lock_notes else None
+        return None if midi is None else note_name(midi)
+
+    def _target_log_f(self) -> float:
+        """Target pitch (log Hz), snapped to a note if note lock is on.
+        Call with self._lock held."""
+        if not self.lock_notes:
+            return math.log(self.pitch)
+        midi = 69.0 + 12.0 * math.log2(self.pitch / 440.0)
+        cur = self._locked_midi
+        if cur is None or abs(midi - cur) > 0.5 + NOTE_LOCK_HYSTERESIS:
+            cur = self._locked_midi = int(round(midi))
+        return math.log(440.0) + (cur - 69) * math.log(2.0) / 12.0
 
     def snapshot(self) -> tuple[float, float, bool]:
         with self._lock:
@@ -323,7 +357,7 @@ class Theremin:
         """Return the next `frames` mono samples as float64 (needs numpy)."""
         np = self._np
         with self._lock:
-            target_log_f = math.log(self.pitch)
+            target_log_f = self._target_log_f()
             target_amp = (self.volume * self.max_amp) if self.on else 0.0
             params = (self.glide_ms, self.brightness,
                       self.vibrato_hz, self.vibrato_cents)
@@ -347,3 +381,8 @@ class Theremin:
             # Never raise out of an audio callback; sounddevice will
             # tear the stream down if we do. Just emit silence.
             outdata.fill(0.0)
+
+
+def note_name(midi: int) -> str:
+    """MIDI note number -> name with octave, e.g. 69 -> "A4"."""
+    return f"{NOTE_NAMES[midi % 12]}{midi // 12 - 1}"

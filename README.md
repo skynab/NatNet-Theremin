@@ -137,6 +137,15 @@ tone. The client's **Sound** panel has six controls:
 | **Reverb mix** | 0.25    | How much room sound to mix in. 0 is dry; 1 is reverb only. |
 | **Reverb s**   | 1.8     | How long the reverb tail rings (time to fade by 60 dB), from 0.2 s (small room) to 6 s (hall). |
 
+**Lock to nearest note** (experimental, off by default) snaps the pitch to the
+nearest note of the equal-tempered scale (A4 = 440 Hz), so it plays in tune
+the way a keyboard would. Glide sets how quickly it slides from one note to
+the next. The note being played is shown next to the checkbox. To stop
+tracking jitter making it flicker between two notes when your hand hovers at
+a boundary, it only changes note once the pitch is clearly past the halfway
+point (0.15 semitone of hysteresis). Turn it on from the start with
+`--lock-notes`.
+
 Volume always eases over about 10 ms, so it never clicks. Real hands already
 wobble, so with live mocap you may want less vibrato than with the sample
 server's smooth animation. Every control can also be set on the command line,

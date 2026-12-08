@@ -145,6 +145,8 @@ class ThereminClient:
         self.vib_depth_v = tk.DoubleVar(value=args.vibrato_depth)  # cents
         self.rev_mix_v   = tk.DoubleVar(value=args.reverb_mix)     # 0..1
         self.rev_decay_v = tk.DoubleVar(value=args.reverb_decay)   # s
+        self.lock_v      = tk.BooleanVar(value=args.lock_notes)
+        self.note_v      = tk.StringVar(value="")
         self.therm_status_v = tk.StringVar()
         self.theremin.set(pitch=self.pitch_v.get(), volume=self.volume_v.get())
 
@@ -247,16 +249,23 @@ class ThereminClient:
         ]
         for i, cell in enumerate(cells):
             self._grid_slider(snd, i // 2, (i % 2) * 3, *cell)
+        lock_row = tk.Frame(snd); lock_row.grid(row=3, column=0, columnspan=6, sticky="w")
+        tk.Checkbutton(lock_row, text="Lock to nearest note (experimental)",
+                       variable=self.lock_v, command=self._on_lock
+                       ).pack(side="left")
+        tk.Label(lock_row, textvariable=self.note_v, font=("Courier", 11, "bold"),
+                 fg="#1565C0").pack(side="left", padx=8)
         tk.Label(snd, text="glide 0 = instant · brightness 0 = pure sine · "
                  "vibrato ¢ 0 = off (fades in on held notes) · reverb s = tail length",
                  fg="#666", anchor="w", justify="left", wraplength=560
-                 ).grid(row=3, column=0, columnspan=6, sticky="w")
+                 ).grid(row=4, column=0, columnspan=6, sticky="w")
+        self._on_lock(log=False)
 
         # --- Log --------------------------------------------------------
         lf = tk.LabelFrame(self.root, text="Log", padx=8, pady=6)
         lf.pack(fill="both", expand=True, padx=10, pady=(4, 10))
         tk.Button(lf, text="Clear log", command=self._clear_log).pack(anchor="e")
-        self.log = scrolledtext.ScrolledText(lf, height=6, font=("Courier", 10),
+        self.log = scrolledtext.ScrolledText(lf, height=5, font=("Courier", 10),
                                              state="disabled")
         self.log.pack(fill="both", expand=True)
         self.log.tag_config("info", foreground="#444")
@@ -299,6 +308,19 @@ class ThereminClient:
         ctl.zero_v.set(f"{value:.3f}")
         self._log(f"[map] {ctl.name} zero = {value:+.3f} m "
                   f"(rigid body {ctl.rb_id()} {ctl.axis_v.get()})", "ok")
+
+    def _on_lock(self, log: bool = True) -> None:
+        on = bool(self.lock_v.get())
+        self.theremin.set(lock_notes=on)
+        if not on:
+            self.note_v.set("")
+        if log:
+            self._log(f"[theremin] note lock {'ON' if on else 'OFF'}", "ok")
+
+    def _refresh_note(self) -> None:
+        if self.lock_v.get():
+            note = self.theremin.locked_note()
+            self.note_v.set(f"-> {note}" if note else "-> ...")
 
     def _grid_slider(self, parent, row, col, label, lo, hi, var, apply,
                      fmt, resolution) -> None:
@@ -439,6 +461,7 @@ class ThereminClient:
             return
         try:
             self._update_from_natnet()
+            self._refresh_note()
         except Exception as e:      # never let one bad frame stop the loop
             self._log(f"!  update error: {e!r}", "err")
         self._after_id = self.root.after(TICK_MS, self._tick)
@@ -617,6 +640,8 @@ def main() -> None:
                    help="Reverb mix 0..1; 0 = dry (default: 0.25)")
     p.add_argument("--reverb-decay", type=float, default=1.8,
                    help="Reverb tail length in seconds (default: 1.8)")
+    p.add_argument("--lock-notes", action="store_true",
+                   help="Start with pitch locked to the nearest note (experimental)")
     p.add_argument("--no-connect", dest="connect", action="store_false",
                    help="Don't connect on startup; press Connect in the UI")
     args = p.parse_args()
