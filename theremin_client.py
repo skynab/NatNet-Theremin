@@ -138,6 +138,8 @@ class ThereminClient:
         self.pitch_v  = tk.DoubleVar(value=440.0)
         self.volume_v = tk.DoubleVar(value=0.7)
         self.on_v     = tk.BooleanVar(value=False)
+        self.glide_v  = tk.DoubleVar(value=args.glide)       # ms
+        self.bright_v = tk.DoubleVar(value=args.brightness)  # 0..1
         self.therm_status_v = tk.StringVar()
         self.theremin.set(pitch=self.pitch_v.get(), volume=self.volume_v.get())
 
@@ -223,12 +225,21 @@ class ThereminClient:
                      lambda v: self._to_synth(pitch=v))
         self._slider(th, "Volume", 0.0, 1.0, self.volume_v,
                      lambda v: self._to_synth(volume=v))
+        tone = tk.Frame(th); tone.pack(fill="x", pady=(6, 0))
+        tk.Label(tone, text="Sound: glide smooths pitch changes (0 = instant); "
+                 "brightness adds harmonics (0 = pure sine)",
+                 fg="#666", anchor="w").pack(fill="x")
+        self._slider(th, "Glide (ms)", 0.0, 300.0, self.glide_v,
+                     lambda v: self.theremin.set(glide_ms=v), fmt="{:.0f}",
+                     resolution=1.0)
+        self._slider(th, "Brightness", 0.0, 1.0, self.bright_v,
+                     lambda v: self.theremin.set(brightness=v))
 
         # --- Log --------------------------------------------------------
         lf = tk.LabelFrame(self.root, text="Log", padx=8, pady=6)
         lf.pack(fill="both", expand=True, padx=10, pady=(4, 10))
         tk.Button(lf, text="Clear log", command=self._clear_log).pack(anchor="e")
-        self.log = scrolledtext.ScrolledText(lf, height=10, font=("Courier", 10),
+        self.log = scrolledtext.ScrolledText(lf, height=6, font=("Courier", 10),
                                              state="disabled")
         self.log.pack(fill="both", expand=True)
         self.log.tag_config("info", foreground="#444")
@@ -272,12 +283,14 @@ class ThereminClient:
         self._log(f"[map] {ctl.name} zero = {value:+.3f} m "
                   f"(rigid body {ctl.rb_id()} {ctl.axis_v.get()})", "ok")
 
-    def _slider(self, parent, label, lo, hi, var, apply) -> None:
+    def _slider(self, parent, label, lo, hi, var, apply, fmt="{:.2f}",
+                resolution=None) -> None:
         row = tk.Frame(parent); row.pack(fill="x", pady=2)
         tk.Label(row, text=label, width=11, anchor="w").pack(side="left")
         val = tk.Label(row, width=8, anchor="e", font=("Courier", 10))
         val.pack(side="right")
-        tk.Scale(row, variable=var, from_=lo, to=hi, resolution=(hi - lo) / 400.0,
+        tk.Scale(row, variable=var, from_=lo, to=hi,
+                 resolution=resolution or (hi - lo) / 400.0,
                  orient="horizontal", showvalue=False
                  ).pack(fill="x", expand=True, side="left", padx=6)
 
@@ -288,7 +301,7 @@ class ThereminClient:
                 v = float(var.get())
             except (ValueError, tk.TclError):
                 return
-            val.config(text=f"{v:.2f}")
+            val.config(text=fmt.format(v))
             apply(v)
             self._refresh_therm_status()
         var.trace_add("write", on_change)
@@ -554,6 +567,10 @@ def main() -> None:
                    help="Rigid body ID for pitch (default: --rigid-body-id)")
     p.add_argument("--volume-rb", type=int, default=None,
                    help="Rigid body ID for volume (default: --rigid-body-id)")
+    p.add_argument("--glide", type=float, default=40.0,
+                   help="Pitch glide time in ms; 0 = instant (default: 40)")
+    p.add_argument("--brightness", type=float, default=0.5,
+                   help="Tone brightness 0..1; 0 = pure sine (default: 0.5)")
     p.add_argument("--no-connect", dest="connect", action="store_false",
                    help="Don't connect on startup; press Connect in the UI")
     args = p.parse_args()

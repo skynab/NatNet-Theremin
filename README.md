@@ -123,6 +123,19 @@ and the resulting output. Untick **Follow rigid bodies** to play with the
 client's own Pitch / Volume sliders instead. The status line shows the frame
 rate and which rigid body IDs have been seen.
 
+## Sound
+
+The synth in `theremin.py` aims for a theremin-like voice rather than a test
+tone. The client's Theremin panel has two controls for it:
+
+| Control        | Default | What it does |
+|----------------|---------|--------------|
+| **Glide (ms)** | 40      | The voice eases toward each new pitch one sample at a time instead of jumping, which turns the stepped control updates into a smooth portamento and softens tracking jitter. 0 is instant; 100–300 ms sounds slow and swoopy. |
+| **Brightness** | 0.5     | Adds harmonics (mostly the 2nd and 3rd) on top of the fundamental, like a real theremin's oscillator. 0 is a pure sine; 1 is the most voice- or violin-like. Loudness stays about the same at any setting. |
+
+Volume always eases over about 10 ms, so it never clicks. Both controls can
+also be set on the command line with `--glide` and `--brightness`.
+
 ## What the server streams
 
 * Command port **1510**: answers `NAT_CONNECT`, `NAT_REQUEST_MODELDEF`,
