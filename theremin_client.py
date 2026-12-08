@@ -41,7 +41,7 @@ from tkinter import scrolledtext
 from typing import NamedTuple
 
 from natnet import NatNetClient
-from theremin import Theremin
+from theremin import NOTE_NAMES, SCALES, Theremin
 
 # 220 Hz (A3) floor: pure sine tones much lower than this are hard to hear on
 # laptop speakers and headphones at normal volume.
@@ -177,6 +177,8 @@ class ThereminClient:
         self.rev_mix_v   = tk.DoubleVar(value=args.reverb_mix)     # 0..1
         self.rev_decay_v = tk.DoubleVar(value=args.reverb_decay)   # s
         self.lock_v      = tk.BooleanVar(value=args.lock_notes)
+        self.scale_v     = tk.StringVar(value=args.scale)
+        self.key_v       = tk.StringVar(value=args.key)
         self.note_v      = tk.StringVar(value="")
         self.therm_status_v = tk.StringVar()
         self.theremin.set(pitch=self.pitch_v.get(), volume=self.volume_v.get())
@@ -281,15 +283,26 @@ class ThereminClient:
         for i, cell in enumerate(cells):
             self._grid_slider(snd, i // 2, (i % 2) * 3, *cell)
         lock_row = tk.Frame(snd); lock_row.grid(row=3, column=0, columnspan=6, sticky="w")
-        tk.Checkbutton(lock_row, text="Lock to nearest note (experimental)",
+        tk.Checkbutton(lock_row, text="Lock to nearest note",
                        variable=self.lock_v, command=self._on_lock
                        ).pack(side="left")
+        tk.Label(lock_row, text="scale (experimental)").pack(side="left", padx=(6, 2))
+        self._scale_menu = tk.OptionMenu(lock_row, self.scale_v, *SCALES,
+                                         command=lambda _v: self._on_scale())
+        self._scale_menu.config(width=18)
+        self._scale_menu.pack(side="left")
+        tk.Label(lock_row, text="key").pack(side="left", padx=(6, 2))
+        self._key_menu = tk.OptionMenu(lock_row, self.key_v, *NOTE_NAMES,
+                                       command=lambda _v: self._on_scale())
+        self._key_menu.config(width=3)
+        self._key_menu.pack(side="left")
         tk.Label(lock_row, textvariable=self.note_v, font=("Courier", 11, "bold"),
                  fg="#1565C0").pack(side="left", padx=8)
         tk.Label(snd, text="glide 0 = instant · brightness 0 = pure sine · "
                  "vibrato ¢ 0 = off (fades in on held notes) · reverb s = tail length",
                  fg="#666", anchor="w", justify="left", wraplength=560
                  ).grid(row=4, column=0, columnspan=6, sticky="w")
+        self._on_scale(log=False)
         self._on_lock(log=False)
 
         # --- Log --------------------------------------------------------
@@ -343,10 +356,18 @@ class ThereminClient:
     def _on_lock(self, log: bool = True) -> None:
         on = bool(self.lock_v.get())
         self.theremin.set(lock_notes=on)
+        # Scale and key only matter while the lock is on.
+        for menu in (self._scale_menu, self._key_menu):
+            menu.config(state=("normal" if on else "disabled"))
         if not on:
             self.note_v.set("")
         if log:
             self._log(f"[theremin] note lock {'ON' if on else 'OFF'}", "ok")
+
+    def _on_scale(self, log: bool = True) -> None:
+        self.theremin.set(scale=self.scale_v.get(), key=self.key_v.get())
+        if log:
+            self._log(f"[theremin] lock scale: {self.key_v.get()} {self.scale_v.get()}", "ok")
 
     def _refresh_note(self) -> None:
         if self.lock_v.get():
@@ -697,8 +718,12 @@ def main() -> None:
                    help="Reverb mix 0..1; 0 = dry (default: 0.25)")
     p.add_argument("--reverb-decay", type=float, default=1.8,
                    help="Reverb tail length in seconds (default: 1.8)")
-    p.add_argument("--lock-notes", action="store_true",
-                   help="Start with pitch locked to the nearest note (experimental)")
+    p.add_argument("--no-lock-notes", dest="lock_notes", action="store_false",
+                   help="Start with the note lock off (continuous pitch)")
+    p.add_argument("--scale", default="Chromatic (all notes)", choices=list(SCALES),
+                   help="Scale the note lock uses (experimental; default: all notes)")
+    p.add_argument("--key", default="C", choices=list(NOTE_NAMES),
+                   help="Root note of --scale (default: C)")
     p.add_argument("--no-connect", dest="connect", action="store_false",
                    help="Don't connect on startup; press Connect in the UI")
     args = p.parse_args()

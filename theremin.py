@@ -27,10 +27,13 @@ What makes it sound like a theremin rather than a test tone:
 * Vibrato: a gentle pitch wobble (rate in Hz, depth in cents) that, like a
   player's, only fades in once a note is held and drops out while the pitch
   is sliding.
-* Note lock (experimental, off by default): the target pitch snaps to the
-  nearest note of the equal-tempered scale (A4 = 440 Hz), and glide slides
-  between notes. A little hysteresis stops it flickering between two notes
-  when the hand hovers at the boundary.
+* Note lock: the target pitch snaps to the nearest note of the
+  equal-tempered scale (A4 = 440 Hz), and glide slides between notes. A
+  little hysteresis stops it flickering between two notes when the hand
+  hovers at the boundary.
+* Scale lock (experimental): the note lock can be limited to the notes of
+  a chosen scale and key (major, minor, pentatonic, blues, ...), so every
+  note it lands on fits.
 * Reverb: the voice is convolved with a synthetic room response (decaying,
   darkening noise) and mixed back in. Partitioned FFT convolution keeps a
   multi-second tail cheap enough for real time with numpy alone.
@@ -59,10 +62,24 @@ AMP_SMOOTH_MS = 10.0        # volume / on-off easing; short enough to feel insta
 VIBRATO_SETTLE_MS = 350.0   # how quickly vibrato fades back in on a held note
 VIBRATO_MOVING_SEMITONES = 0.5  # gliding farther than this = "moving", no vibrato
 # Note lock: stay on the current note until the pitch is this many semitones
-# past the halfway point to the next one, so tracking jitter at a boundary
-# doesn't make it flicker between two notes.
+# past the halfway point to the next allowed note, so tracking jitter at a
+# boundary doesn't make it flicker between two notes.
 NOTE_LOCK_HYSTERESIS = 0.15
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+# Scales for the note lock, as semitones above the key's root note.
+SCALES = {
+    "Chromatic (all notes)": (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+    "Major":                 (0, 2, 4, 5, 7, 9, 11),
+    "Natural minor":         (0, 2, 3, 5, 7, 8, 10),
+    "Harmonic minor":        (0, 2, 3, 5, 7, 8, 11),
+    "Major pentatonic":      (0, 2, 4, 7, 9),
+    "Minor pentatonic":      (0, 3, 5, 7, 10),
+    "Blues":                 (0, 3, 5, 6, 7, 10),
+    "Dorian":                (0, 2, 3, 5, 7, 9, 10),
+    "Mixolydian":            (0, 2, 4, 5, 7, 9, 10),
+}
+CHROMATIC = "Chromatic (all notes)"
 
 REVERB_BLOCK = 512          # partition size for the convolution reverb
 # Wet level relative to dry. A room boosts some pitches and cuts others, so
@@ -180,6 +197,9 @@ class Theremin:
         self.reverb_mix = 0.25        # 0 = dry .. 1 = all reverb
         self.reverb_decay_s = 1.8     # time for the tail to fall by 60 dB
         self.lock_notes = False       # snap pitch to the nearest note
+        self.scale = CHROMATIC        # which notes the lock may use (SCALES key)
+        self.key = "C"                # root note of the scale (NOTE_NAMES)
+        self._allowed = frozenset(range(12))  # allowed pitch classes (0 = C)
         self._locked_midi = None      # note currently locked to (MIDI number)
         # Audio-thread state: where the voice actually is right now.
         self._phase = 0.0
@@ -247,7 +267,9 @@ class Theremin:
             vibrato_cents: float | None = None,
             reverb_mix: float | None = None,
             reverb_decay_s: float | None = None,
-            lock_notes: bool | None = None) -> None:
+            lock_notes: bool | None = None,
+            scale: str | None = None,
+            key: str | None = None) -> None:
         # Building a new impulse response takes a few ms; do it outside the
         # lock so the audio thread never waits on it.
         new_H = None
@@ -275,6 +297,18 @@ class Theremin:
             if lock_notes is not None:
                 self.lock_notes = bool(lock_notes)
                 self._locked_midi = None
+            if scale is not None or key is not None:
+                if scale is not None:
+                    if scale not in SCALES:
+                        raise ValueError(f"unknown scale {scale!r}")
+                    self.scale = scale
+                if key is not None:
+                    if key not in NOTE_NAMES:
+                        raise ValueError(f"unknown key {key!r}")
+                    self.key = key
+                root = NOTE_NAMES.index(self.key)
+                self._allowed = frozenset((root + i) % 12 for i in SCALES[self.scale])
+                self._locked_midi = None
             if new_H is not None:
                 self.reverb_decay_s = reverb_decay_s
                 self._reverb_H = new_H
@@ -292,9 +326,16 @@ class Theremin:
         if not self.lock_notes:
             return math.log(self.pitch)
         midi = 69.0 + 12.0 * math.log2(self.pitch / 440.0)
+        # Nearest note in the scale (a gap is at most 4 semitones wide).
+        base = int(round(midi))
+        nearest = min((n for n in range(base - 4, base + 5) if n % 12 in self._allowed),
+                      key=lambda n: abs(midi - n))
         cur = self._locked_midi
-        if cur is None or abs(midi - cur) > 0.5 + NOTE_LOCK_HYSTERESIS:
-            cur = self._locked_midi = int(round(midi))
+        # Switch only once the pitch is clearly closer to another note: that
+        # puts the switch point HYSTERESIS past the halfway mark either way.
+        if (cur is None or cur % 12 not in self._allowed
+                or abs(midi - cur) - abs(midi - nearest) > 2 * NOTE_LOCK_HYSTERESIS):
+            cur = self._locked_midi = nearest
         return math.log(440.0) + (cur - 69) * math.log(2.0) / 12.0
 
     def snapshot(self) -> tuple[float, float, bool]:

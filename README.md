@@ -142,14 +142,21 @@ tone. The client's **Sound** panel has six controls:
 | **Reverb mix** | 0.25    | How much room sound to mix in. 0 is dry; 1 is reverb only. |
 | **Reverb s**   | 1.8     | How long the reverb tail rings (time to fade by 60 dB), from 0.2 s (small room) to 6 s (hall). |
 
-**Lock to nearest note** (experimental, off by default) snaps the pitch to the
-nearest note of the equal-tempered scale (A4 = 440 Hz), so it plays in tune
-the way a keyboard would. Glide sets how quickly it slides from one note to
-the next. The note being played is shown next to the checkbox. To stop
-tracking jitter making it flicker between two notes when your hand hovers at
-a boundary, it only changes note once the pitch is clearly past the halfway
-point (0.15 semitone of hysteresis). Turn it on from the start with
-`--lock-notes`.
+**Lock to nearest note** (on by default) snaps the pitch to the nearest note
+of the equal-tempered scale (A4 = 440 Hz), so it plays in tune the way a
+keyboard would. Glide sets how quickly it slides from one note to the next.
+The note being played is shown next to the controls. To stop tracking jitter
+making it flicker between two notes when your hand hovers at a boundary, it
+only changes note once the pitch is clearly past the halfway point (0.15
+semitone of hysteresis). Untick it, or start with `--no-lock-notes`, for the
+classic continuous theremin pitch.
+
+**Scale** (experimental) limits the lock to the notes of a scale in the chosen
+**key**, so every note it lands on fits. *Chromatic (all notes)* is the default
+and allows every note. The others are Major, Natural minor, Harmonic minor,
+Major pentatonic, Minor pentatonic, Blues, Dorian and Mixolydian. Pentatonic
+scales are the most forgiving: it's hard to play a wrong-sounding note. From
+the command line: `--scale "Minor pentatonic" --key A`.
 
 **Volume is perceptual.** The 0–1 volume controls loudness, not raw
 amplitude: amplitude = volume^1.66, which follows how hearing works, so 0.5
