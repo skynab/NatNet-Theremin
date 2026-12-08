@@ -20,10 +20,11 @@ NatNetClient (natnet/NatNetClient.py) to connect and decode frames:
 
 What it streams:
 
-* 1 rigid body (default "Theremin", ID 1). Its position is either animated
-  (a slow Lissajous sweep so pitch and volume both move) or set by hand
-  with the X / Y / Z sliders.
-* 1 marker set with 4 markers circling the rigid body.
+* 2 rigid bodies, "RightHand" (ID 1) and "LeftHand" (ID 2), so the client can
+  drive pitch and volume from one body or from two. Their positions are
+  either animated (slow Lissajous sweeps) or set by hand with each body's
+  X / Y / Z sliders.
+* 1 marker set per rigid body, with 4 markers circling it.
 * 2 legacy unlabeled markers.
 
 Run it:
@@ -149,14 +150,14 @@ MARKER_OFFSETS = [(-0.05, 0.0, 0.0), (0.05, 0.0, 0.0),
                   (0.0, 0.05, 0.0), (0.0, 0.0, 0.05)]
 
 
-def build_model_def(rb_name: str, rb_id: int, marker_names) -> bytes:
-    """One markerset + one rigid body."""
-    datasets = [
-        (0, build_marker_set_description(rb_name, marker_names)),  # 0 = Markerset
-        (1, build_rigid_body_description_4_2(                      # 1 = Rigid Body
-            name=rb_name, rb_id=rb_id, parent_id=-1, pos=(0.0, 0.0, 0.0),
-            marker_offsets=MARKER_OFFSETS, marker_names=marker_names)),
-    ]
+def build_model_def(bodies, marker_names) -> bytes:
+    """One markerset + one rigid body per (name, id) in `bodies`."""
+    datasets = []
+    for name, rb_id in bodies:
+        datasets.append((0, build_marker_set_description(name, marker_names)))  # Markerset
+        datasets.append((1, build_rigid_body_description_4_2(                  # Rigid Body
+            name=name, rb_id=rb_id, parent_id=-1, pos=(0.0, 0.0, 0.0),
+            marker_offsets=MARKER_OFFSETS, marker_names=marker_names)))
     payload = i32(len(datasets))
     for type_id, body in datasets:
         payload += i32(type_id)
@@ -165,35 +166,41 @@ def build_model_def(rb_name: str, rb_id: int, marker_names) -> bytes:
     return pack_message(NAT_MODELDEF, payload)
 
 
-def build_frame_of_data(frame_number: int, t: float, rb_name: str, rb_id: int,
-                        marker_names, pos, rot) -> bytes:
-    """NAT_FRAMEOFDATA for NatNet 4.5. Mirrors NatNetClient.__unpack_mocap_data."""
-    px, py, pz = pos
+def build_frame_of_data(frame_number: int, t: float, bodies, marker_names,
+                        poses) -> bytes:
+    """NAT_FRAMEOFDATA for NatNet 4.5. Mirrors NatNetClient.__unpack_mocap_data.
 
+    `bodies` is a list of (name, id); `poses` the matching list of
+    ((x, y, z), (qx, qy, qz, qw)).
+    """
     # --- Frame Prefix --------------------------------------------------------
     body = i32(frame_number)
 
-    # --- Marker Set Data: markers circling the rigid body --------------------
-    ms_inner  = cstr(rb_name)
-    ms_inner += i32(len(marker_names))
+    # --- Marker Set Data: markers circling each rigid body -------------------
+    ms_inner = b""
     radius = 0.10
-    for i in range(len(marker_names)):
-        angle = t + (i * 2.0 * math.pi / len(marker_names))
-        ms_inner += vec3(px + radius * math.cos(angle), py,
-                         pz + radius * math.sin(angle))
-    body += i32(1) + section(ms_inner)
+    for (name, _rb_id), ((px, py, pz), _rot) in zip(bodies, poses):
+        ms_inner += cstr(name)
+        ms_inner += i32(len(marker_names))
+        for i in range(len(marker_names)):
+            angle = t + (i * 2.0 * math.pi / len(marker_names))
+            ms_inner += vec3(px + radius * math.cos(angle), py,
+                             pz + radius * math.sin(angle))
+    body += i32(len(bodies)) + section(ms_inner)
 
     # --- Legacy Other Markers ------------------------------------------------
     legacy_inner = vec3(1.0, 1.0, 0.0) + vec3(-1.0, 1.0, 0.0)
     body += i32(2) + section(legacy_inner)
 
     # --- Rigid Body Data -----------------------------------------------------
-    rb_inner  = i32(rb_id)
-    rb_inner += vec3(px, py, pz)
-    rb_inner += quat(*rot)
-    rb_inner += f32(0.0005)                      # mean marker error (m)
-    rb_inner += i16(0x01)                        # param: tracking_valid
-    body += i32(1) + section(rb_inner)
+    rb_inner = b""
+    for (_name, rb_id), (pos, rot) in zip(bodies, poses):
+        rb_inner += i32(rb_id)
+        rb_inner += vec3(*pos)
+        rb_inner += quat(*rot)
+        rb_inner += f32(0.0005)                  # mean marker error (m)
+        rb_inner += i16(0x01)                    # param: tracking_valid
+    body += i32(len(bodies)) + section(rb_inner)
 
     # --- Skeleton / Asset / Labeled / Force Plate / Device / IMU / GPIO ------
     # All empty, but each section still needs (count, size) headers.
@@ -221,40 +228,47 @@ def build_frame_of_data(frame_number: int, t: float, rb_name: str, rb_id: int,
     return pack_message(NAT_FRAMEOFDATA, body)
 
 
-def animated_pose(t: float):
-    """Default motion: a slow Lissajous sweep. X (volume by default on the
-    client) and Y (pitch) run at different rates so you hear every
-    combination; the body also spins about Y."""
-    x = 0.8 * math.sin(0.50 * t)
-    y = 1.0 + 0.8 * math.sin(0.31 * t)
-    z = 0.3 * math.cos(0.50 * t)
-    rot = (0.0, math.sin(t * 0.5), 0.0, math.cos(t * 0.5))
-    return (x, y, z), rot
+DEFAULT_BODIES = [("RightHand", 1), ("LeftHand", 2)]
+
+
+def animated_poses(t: float):
+    """Default motion: slow Lissajous sweeps, one per rigid body. Each body's
+    X (volume by default on the client) and Y (pitch) run at different rates
+    so you hear every combination; the bodies also spin about Y."""
+    right = ((0.8 * math.sin(0.50 * t),
+              1.0 + 0.8 * math.sin(0.31 * t),
+              0.3 * math.cos(0.50 * t)),
+             (0.0, math.sin(t * 0.5), 0.0, math.cos(t * 0.5)))
+    left = ((0.8 * math.sin(0.23 * t + 1.0),
+             1.0 + 0.5 * math.sin(0.43 * t),
+             -0.3),
+            (0.0, -math.sin(t * 0.3), 0.0, math.cos(t * 0.3)))
+    return [right, left]
 
 
 # ----- Server ---------------------------------------------------------------
 class NatNetServer:
     """A toy NatNet 4.5 server: one command-port responder + one streamer.
 
-    `pose_provider(t) -> ((x, y, z), (qx, qy, qz, qw))` is called once per
-    frame from the stream thread; it must be thread-safe. `log(msg)` is
+    `bodies` is a list of (name, streaming id). `pose_provider(t)` returns
+    a matching list of ((x, y, z), (qx, qy, qz, qw)); it is called once per
+    frame from the stream thread and must be thread-safe. `log(msg)` is
     called from background threads too.
     """
 
     def __init__(self, server_ip="127.0.0.1", multicast_ip=DEFAULT_MULTICAST,
                  command_port=DEFAULT_COMMAND_PORT, data_port=DEFAULT_DATA_PORT,
                  frame_rate=120.0, use_multicast=True,
-                 rigid_body_name="Theremin", rigid_body_id=1,
+                 bodies=DEFAULT_BODIES,
                  marker_names=("M1", "M2", "M3", "M4"),
-                 pose_provider=animated_pose, log=print):
+                 pose_provider=animated_poses, log=print):
         self.server_ip     = server_ip
         self.multicast     = multicast_ip
         self.cmd_port      = command_port
         self.data_port     = data_port
         self.frame_rate    = frame_rate
         self.use_multicast = use_multicast
-        self.rb_name       = rigid_body_name
-        self.rb_id         = rigid_body_id
+        self.bodies        = [(str(n), int(i)) for n, i in bodies]
         self.markers       = list(marker_names)
         self.pose_provider = pose_provider
         self.log           = log
@@ -291,7 +305,8 @@ class NatNetServer:
         self.log(f"[server] command port udp://{self.server_ip}:{self.cmd_port}")
         self.log(f"[server] streaming {mode} @ {self.frame_rate:g} Hz "
                  f"(NatNet {NAT_NET_VERSION[0]}.{NAT_NET_VERSION[1]})")
-        self.log(f"[server] rigid body '{self.rb_name}' id={self.rb_id}")
+        for name, rb_id in self.bodies:
+            self.log(f"[server] rigid body '{name}' id={rb_id}")
         self._threads = [
             threading.Thread(target=self._command_loop, name="cmd", daemon=True),
             threading.Thread(target=self._stream_loop, name="stream", daemon=True),
@@ -363,13 +378,8 @@ class NatNetServer:
                 time.sleep(min(period, next_t - now))
                 continue
             t = now - t0
-            try:
-                pos, rot = self.pose_provider(t)
-            except Exception as e:
-                self.log(f"[stream] pose provider error: {e}")
-                pos, rot = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)
-            pkt = build_frame_of_data(self.frames_sent, t, self.rb_name,
-                                      self.rb_id, self.markers, pos, rot)
+            pkt = build_frame_of_data(self.frames_sent, t, self.bodies,
+                                      self.markers, self._poses(t))
 
             if self.use_multicast:
                 try:
@@ -390,6 +400,17 @@ class NatNetServer:
             next_t += period
             if next_t < now - 1.0:   # fell way behind (e.g. laptop slept)
                 next_t = now
+
+    def _poses(self, t):
+        try:
+            poses = list(self.pose_provider(t))
+            if len(poses) == len(self.bodies):
+                return poses
+            self.log(f"[stream] pose provider gave {len(poses)} poses "
+                     f"for {len(self.bodies)} bodies")
+        except Exception as e:
+            self.log(f"[stream] pose provider error: {e}")
+        return [((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))] * len(self.bodies)
 
     def _live_unicast_clients(self, now):
         with self._lock:
@@ -418,14 +439,13 @@ class NatNetServer:
         elif msg_id == NAT_REQUEST_MODELDEF:
             self.log(f"[cmd] NAT_REQUEST_MODELDEF from {who} -> ModelDef")
             self._cmd_sock.sendto(
-                build_model_def(self.rb_name, self.rb_id, self.markers), addr)
+                build_model_def(self.bodies, self.markers), addr)
             self._touch_client(addr)
 
         elif msg_id == NAT_REQUEST_FRAMEOFDATA:
-            pos, rot = self.pose_provider(0.0)
             self._cmd_sock.sendto(
-                build_frame_of_data(self.frames_sent, 0.0, self.rb_name,
-                                    self.rb_id, self.markers, pos, rot), addr)
+                build_frame_of_data(self.frames_sent, 0.0, self.bodies,
+                                    self.markers, self._poses(0.0)), addr)
 
         elif msg_id == NAT_REQUEST:
             cmd_str = data[4:].split(b"\0", 1)[0].decode("utf-8", errors="replace")
@@ -485,23 +505,27 @@ class ServerApp:
         self.data_port_v  = tk.StringVar(value=str(args.data_port))
         self.rate_v       = tk.StringVar(value=f"{args.rate:g}")
         self.use_mc_v     = tk.BooleanVar(value=not args.unicast)
-        self.rb_name_v    = tk.StringVar(value=args.rigid_body)
-        self.rb_id_v      = tk.IntVar(value=args.rigid_body_id)
+        defaults = [(args.rigid_body, args.rigid_body_id),
+                    (args.rigid_body_2, args.rigid_body_2_id)]
+        self.rb_name_v = [tk.StringVar(value=n) for n, _ in defaults]
+        self.rb_id_v   = [tk.IntVar(value=i) for _, i in defaults]
         self.status_v     = tk.StringVar(value="stopped")
         self.stats_v      = tk.StringVar(value="")
         self.mode_v       = tk.StringVar(value="animate")
-        self.axis_v = {a: tk.DoubleVar(value=(lo + hi) / 2.0)
-                       for a, (lo, hi) in AXIS_RANGES.items()}
+        # One {axis: DoubleVar} per rigid body.
+        self.axis_v = [{a: tk.DoubleVar(value=(lo + hi) / 2.0)
+                        for a, (lo, hi) in AXIS_RANGES.items()}
+                       for _ in defaults]
 
-        # Pose shared with the stream thread. Written on the Tk thread from
-        # the sliders (manual) and read by _pose() on the stream thread.
+        # Poses shared with the stream thread. Written on the Tk thread from
+        # the sliders (manual) and read by _poses() on the stream thread.
         self._pose_lock = threading.Lock()
         self._manual = False
-        self._manual_pos = tuple(self.axis_v[a].get() for a in "XYZ")
-        self._last_pos = self._manual_pos
+        self._manual_pos = [tuple(v[a].get() for a in "XYZ") for v in self.axis_v]
+        self._last_pos = list(self._manual_pos)
 
         root.title("NatNet server")
-        root.geometry("640x720")
+        root.geometry("660x860")
         root.protocol("WM_DELETE_WINDOW", self._close)
         self._build_ui()
         self._on_mode()
@@ -540,13 +564,6 @@ class ServerApp:
             self._settings.append(rb)
         entry(r2, "group:", self.multicast_v, 14)
         entry(r2, "Rate (Hz):", self.rate_v, 6)
-        r3 = tk.Frame(st); r3.pack(fill="x", pady=2)
-        entry(r3, "Rigid body name:", self.rb_name_v, 14)
-        tk.Label(r3, text="ID:").pack(side="left", padx=(6, 2))
-        sp = tk.Spinbox(r3, from_=1, to=999, width=5, textvariable=self.rb_id_v)
-        sp.pack(side="left")
-        self._settings.append(sp)
-
         r4 = tk.Frame(st); r4.pack(fill="x", pady=(6, 2))
         self.start_btn = tk.Button(r4, text="Start", width=10, command=self._toggle)
         self.start_btn.pack(side="left")
@@ -555,48 +572,58 @@ class ServerApp:
         tk.Label(st, textvariable=self.stats_v, font=("Courier", 10),
                  fg="#444", anchor="w").pack(fill="x")
 
-        # --- Rigid body pose --------------------------------------------
-        pose = tk.LabelFrame(self.root, text="Rigid body position (meters, Y-up)",
+        # --- Rigid body poses -------------------------------------------
+        pose = tk.LabelFrame(self.root, text="Rigid body positions (meters, Y-up)",
                              padx=8, pady=6)
         pose.pack(fill="x", padx=10, pady=4)
         mr = tk.Frame(pose); mr.pack(fill="x", pady=(0, 4))
-        tk.Radiobutton(mr, text="Animate (Lissajous sweep)", value="animate",
+        tk.Radiobutton(mr, text="Animate (Lissajous sweeps)", value="animate",
                        variable=self.mode_v, command=self._on_mode).pack(side="left")
         tk.Radiobutton(mr, text="Manual (drag the sliders)", value="manual",
                        variable=self.mode_v, command=self._on_mode
                        ).pack(side="left", padx=12)
 
         self._scales = []
-        for axis in "XYZ":
-            lo, hi = AXIS_RANGES[axis]
-            row = tk.Frame(pose); row.pack(fill="x", pady=2)
-            tk.Label(row, text=axis, width=3, anchor="w").pack(side="left")
-            val = tk.Label(row, width=8, anchor="e", font=("Courier", 10))
-            val.pack(side="right")
-            sc = tk.Scale(row, variable=self.axis_v[axis], from_=lo, to=hi,
-                          resolution=(hi - lo) / 400.0, orient="horizontal",
-                          showvalue=False)
-            sc.pack(fill="x", expand=True, side="left", padx=6)
-            self._scales.append(sc)
+        for b, axes in enumerate(self.axis_v):
+            box = tk.LabelFrame(pose, text=f"Rigid body {b + 1}", padx=6, pady=2)
+            box.pack(fill="x", pady=2)
+            hdr = tk.Frame(box); hdr.pack(fill="x")
+            entry(hdr, "Name:", self.rb_name_v[b], 14)
+            tk.Label(hdr, text="Streaming ID:").pack(side="left", padx=(10, 2))
+            sp = tk.Spinbox(hdr, from_=1, to=999, width=5,
+                            textvariable=self.rb_id_v[b])
+            sp.pack(side="left")
+            self._settings.append(sp)
+            for axis in "XYZ":
+                lo, hi = AXIS_RANGES[axis]
+                row = tk.Frame(box); row.pack(fill="x")
+                tk.Label(row, text=axis, width=3, anchor="w").pack(side="left")
+                val = tk.Label(row, width=8, anchor="e", font=("Courier", 10))
+                val.pack(side="right")
+                sc = tk.Scale(row, variable=axes[axis], from_=lo, to=hi,
+                              resolution=(hi - lo) / 400.0, orient="horizontal",
+                              showvalue=False)
+                sc.pack(fill="x", expand=True, side="left", padx=6)
+                self._scales.append(sc)
 
-            def on_change(*_a, _v=self.axis_v[axis], _l=val):
-                _l.config(text=f"{_v.get():+.3f}")
-                self._store_manual()
-            self.axis_v[axis].trace_add("write", on_change)
-            on_change()
+                def on_change(*_a, _v=axes[axis], _l=val):
+                    _l.config(text=f"{_v.get():+.3f}")
+                    self._store_manual()
+                axes[axis].trace_add("write", on_change)
+                on_change()
 
         # --- Log --------------------------------------------------------
         lf = tk.LabelFrame(self.root, text="Log", padx=8, pady=6)
         lf.pack(fill="both", expand=True, padx=10, pady=(4, 10))
         tk.Button(lf, text="Clear log", command=self._clear_log).pack(anchor="e")
-        self.log = scrolledtext.ScrolledText(lf, height=12, font=("Courier", 10),
+        self.log = scrolledtext.ScrolledText(lf, height=8, font=("Courier", 10),
                                              state="disabled")
         self.log.pack(fill="both", expand=True)
 
     # ---- Pose plumbing ----------------------------------------------------
     def _store_manual(self) -> None:
         try:
-            pos = tuple(float(self.axis_v[a].get()) for a in "XYZ")
+            pos = [tuple(float(v[a].get()) for a in "XYZ") for v in self.axis_v]
         except (ValueError, self.tk.TclError):
             return
         with self._pose_lock:
@@ -611,15 +638,15 @@ class ServerApp:
         if manual:
             self._store_manual()
 
-    def _pose(self, t: float):
+    def _poses(self, t: float):
         """Called on the stream thread once per frame."""
         with self._pose_lock:
             if self._manual:
-                pos, rot = self._manual_pos, (0.0, 0.0, 0.0, 1.0)
+                poses = [(p, (0.0, 0.0, 0.0, 1.0)) for p in self._manual_pos]
             else:
-                pos, rot = animated_pose(t)
-            self._last_pos = pos
-        return pos, rot
+                poses = animated_poses(t)
+            self._last_pos = [p for p, _ in poses]
+        return poses
 
     # ---- Start / stop -----------------------------------------------------
     def _toggle(self) -> None:
@@ -639,9 +666,9 @@ class ServerApp:
                 data_port=int(self.data_port_v.get()),
                 frame_rate=max(1.0, float(self.rate_v.get())),
                 use_multicast=bool(self.use_mc_v.get()),
-                rigid_body_name=self.rb_name_v.get().strip() or "Theremin",
-                rigid_body_id=int(self.rb_id_v.get()),
-                pose_provider=self._pose,
+                bodies=[(n.get().strip() or f"Body{i + 1}", int(rid.get()))
+                        for i, (n, rid) in enumerate(zip(self.rb_name_v, self.rb_id_v))],
+                pose_provider=self._poses,
                 log=self.log_q.put,
             )
             srv.start()
@@ -666,11 +693,12 @@ class ServerApp:
         srv = self.server
         if srv is not None:
             with self._pose_lock:
-                manual, pos = self._manual, self._last_pos
+                manual, positions = self._manual, list(self._last_pos)
             if not manual:
-                # Mirror the animated position onto the (disabled) sliders.
-                for a, v in zip("XYZ", pos):
-                    self.axis_v[a].set(round(v, 4))
+                # Mirror the animated positions onto the (disabled) sliders.
+                for axes, pos in zip(self.axis_v, positions):
+                    for a, v in zip("XYZ", pos):
+                        axes[a].set(round(v, 4))
             clients = (f"unicast clients={srv.client_count()}"
                        if not srv.use_multicast else "multicast")
             self.stats_v.set(f"frames sent={srv.frames_sent}   {clients}")
@@ -726,11 +754,16 @@ def main():
     p.add_argument("--data-port", type=int, default=DEFAULT_DATA_PORT)
     p.add_argument("--rate", type=float, default=120.0,
                    help="Frames per second (default: 120).")
-    p.add_argument("--rigid-body", default="Theremin",
-                   help="Name of the synthetic rigid body / markerset.")
-    p.add_argument("--rigid-body-id", type=int, default=1)
+    p.add_argument("--rigid-body", default=DEFAULT_BODIES[0][0],
+                   help=f"Name of rigid body 1 (default: {DEFAULT_BODIES[0][0]}).")
+    p.add_argument("--rigid-body-id", type=int, default=DEFAULT_BODIES[0][1],
+                   help=f"Streaming ID of rigid body 1 (default: {DEFAULT_BODIES[0][1]}).")
+    p.add_argument("--rigid-body-2", default=DEFAULT_BODIES[1][0],
+                   help=f"Name of rigid body 2 (default: {DEFAULT_BODIES[1][0]}).")
+    p.add_argument("--rigid-body-2-id", type=int, default=DEFAULT_BODIES[1][1],
+                   help=f"Streaming ID of rigid body 2 (default: {DEFAULT_BODIES[1][1]}).")
     p.add_argument("--headless", action="store_true",
-                   help="No UI: stream the animated rigid body until Ctrl-C.")
+                   help="No UI: stream the animated rigid bodies until Ctrl-C.")
     args = p.parse_args()
 
     if args.headless:
@@ -738,7 +771,8 @@ def main():
             server_ip=args.server_ip, multicast_ip=args.multicast,
             command_port=args.command_port, data_port=args.data_port,
             frame_rate=args.rate, use_multicast=not args.unicast,
-            rigid_body_name=args.rigid_body, rigid_body_id=args.rigid_body_id,
+            bodies=[(args.rigid_body, args.rigid_body_id),
+                    (args.rigid_body_2, args.rigid_body_2_id)],
         ).run_forever()
         return
 

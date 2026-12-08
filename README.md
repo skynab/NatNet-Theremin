@@ -5,11 +5,12 @@ move a rigid body up and down to change pitch and side to side to change
 volume. Everything is Python.
 
 * **`natnet_server.py`** is a small NatNet 4.5 server that stands in for
-  Motive. It streams one rigid body that either moves on its own or follows
-  X/Y/Z sliders.
+  Motive. It streams two rigid bodies that either move on their own or
+  follow X/Y/Z sliders.
 * **`theremin_client.py`** connects with the NatNet SDK's Python
-  `NatNetClient`, follows one rigid body by its streaming ID, and maps its
-  position onto a sine-wave synth.
+  `NatNetClient` and maps rigid body positions onto a sine-wave synth. Pitch
+  and volume can each follow a different rigid body, and each has a
+  settable zero point.
 
 Point the client at a real Motive instead of `natnet_server.py` and it works
 the same way.
@@ -58,8 +59,12 @@ python3 theremin_client.py          # terminal 2: connects right away
 ```
 
 In the client, press **Theremin: ON**. The server's default *Animate* mode
-sweeps the rigid body so you hear pitch and volume move. Switch the server
+sweeps the rigid bodies so you hear pitch and volume move. Switch the server
 to *Manual* and drag the X / Y / Z sliders to play it by hand.
+
+To play with two hands, set the client's **Volume → Rigid body** to `2`
+(or start it with `--pitch-rb 1 --volume-rb 2`). Pitch then follows
+RightHand (ID 1) and volume follows LeftHand (ID 2).
 
 Both ends default to **multicast on 127.0.0.1**, like Motive's loopback
 default. For unicast, pick *Unicast* on both, or pass `--unicast` to both.
@@ -71,11 +76,13 @@ the **Local Interface** IP and transmission type, and check that your
 rigid body has **Streaming ID** set. Then:
 
 ```sh
-python3 theremin_client.py --server <motive-ip> --client <this-pc-ip> --rigid-body-id <id>
+python3 theremin_client.py --server <motive-ip> --client <this-pc-ip> --pitch-rb <id> --volume-rb <id>
 ```
 
-(add `--unicast` if Motive is set to unicast). You can also change these in
-the client UI after pressing **Disconnect**.
+Use the same ID for both to play with one rigid body (or pass
+`--rigid-body-id <id>`), and add `--unicast` if Motive is set to unicast. You
+can change the IPs in the client UI after pressing **Disconnect**, and the
+rigid body IDs at any time.
 
 ### Across two machines with `natnet_server.py`
 
@@ -90,16 +97,31 @@ python3 theremin_client.py --server 192.168.1.10 --client 192.168.1.20
 
 ## Mapping (client)
 
-| Theremin | Default source           | Output range                      |
-|----------|--------------------------|-----------------------------------|
-| Pitch    | Y axis, 0 … 2 m          | 220 … 2000 Hz, musical (log) scale |
-| Volume   | X axis, −1 … 1 m         | 0 … 1                             |
+Pitch and volume are set up separately. Each one has:
 
-Axes and ranges can be changed live. Inverted ranges (e.g. `2.0` to `0.0`)
-flip the direction, and values outside a range are clamped. Untick
-**Follow rigid body** to stop following the stream and play with the client's
-own Pitch / Volume sliders. The status line shows the stream rate and which
-rigid body IDs have been seen.
+| Setting        | Meaning                                                                 |
+|----------------|-------------------------------------------------------------------------|
+| **Rigid body** | Streaming ID of the body that drives it. Pitch and volume can use the same body or different ones. |
+| **Axis**       | Which coordinate of that body's position to use: X, Y or Z.             |
+| **Zero**       | The position (m) that means *lowest pitch* or *silent*. **Set zero here** captures where the body is now. |
+| **Span**       | How far (m) to move from zero to reach full scale (2000 Hz, or full volume). A negative span works in the opposite direction. |
+
+Defaults:
+
+| Theremin | Rigid body | Axis | Zero   | Span  | Output                              |
+|----------|------------|------|--------|-------|-------------------------------------|
+| Pitch    | 1          | Y    | 0.0 m  | 2.0 m | 220 … 2000 Hz, musical (log) scale  |
+| Volume   | 1          | X    | −1.0 m | 2.0 m | 0 … 1                               |
+
+To set a baseline, hold the rigid body where you want the bottom of the range
+and press **Set zero here** for pitch, volume, or **Set both zeros here**.
+Moving away from that point by up to the span raises the pitch or volume;
+going past the zero in the other direction stays at the bottom of the range.
+
+Under each control, a live line shows the axis value, the distance from zero,
+and the resulting output. Untick **Follow rigid bodies** to play with the
+client's own Pitch / Volume sliders instead. The status line shows the frame
+rate and which rigid body IDs have been seen.
 
 ## What the server streams
 
@@ -111,10 +133,11 @@ rigid body IDs have been seen.
   * **unicast** back to each client's command socket, the same way Motive
     does it. A unicast client that goes 5 s without sending keep-alives is
     dropped.
-* Each frame holds one rigid body (`Theremin`, ID 1, configurable), one marker
-  set with four markers circling it, and two legacy unlabeled markers.
+* Each frame holds two rigid bodies, `RightHand` (ID 1) and `LeftHand`
+  (ID 2), with names and IDs configurable. Each has a marker set with four
+  markers circling it, and there are two legacy unlabeled markers.
 
-`python3 natnet_server.py --headless` streams the animated body with no UI
+`python3 natnet_server.py --headless` streams the animated bodies with no UI
 (stop it with Ctrl-C). Run `--help` on either script to see every option.
 
 ## Vendored NatNet SDK

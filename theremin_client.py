@@ -5,11 +5,18 @@
 theremin_client.py - NatNet client that plays a digital theremin.
 
 Connects to a NatNet server (OptiTrack Motive, or natnet_server.py from this
-repo) with the vendored Python NatNetClient, picks one rigid body, and maps
-its position onto the theremin:
+repo) with the vendored Python NatNetClient and maps rigid body positions
+onto the theremin. Pitch and volume are configured separately; each has:
 
-* one axis -> pitch  (default: Y, 0..2 m -> 220..2000 Hz, musical/log scale)
-* one axis -> volume (default: X, -1..1 m -> 0..1)
+* a rigid body (they can be the same body or two different ones)
+* an axis of that body's position (X, Y or Z)
+* a zero: the position that means "lowest pitch" / "silent". Press
+  "Set zero here" to capture where the body is right now.
+* a span: how far (m) you move from zero to reach full scale. Negative
+  spans work in the opposite direction.
+
+Defaults: pitch  = body 1, Y, zero 0.0 m, span 2.0 m -> 220..2000 Hz (log)
+          volume = body 1, X, zero -1.0 m, span 2.0 m -> 0..1
 
 Everything is editable live in the UI. The theremin's on/off switch, the
 Test Sound button and the manual sliders work with or without a stream.
@@ -18,7 +25,7 @@ Run it:
 
     python3 theremin_client.py
     python3 theremin_client.py --server 192.168.1.20 --client 192.168.1.30
-    python3 theremin_client.py --unicast --rigid-body-id 2
+    python3 theremin_client.py --pitch-rb 1 --volume-rb 2
 
 Sound needs sounddevice + numpy (pip install -r requirements.txt); without
 them the UI still works and shows a NO SOUND banner.
@@ -55,6 +62,42 @@ def map_axis(value: float, in_min: float, in_max: float,
     return out_min + t * (out_max - out_min)
 
 
+class AxisControl:
+    """One theremin parameter (pitch or volume) driven by one axis of one
+    rigid body: value = map(position[axis] - zero, 0..span -> out range)."""
+
+    def __init__(self, name: str, unit: str, out_lo: float, out_hi: float,
+                 rb_id: int, axis: str, zero: float, span: float,
+                 log: bool = False) -> None:
+        self.name, self.unit = name, unit
+        self.out_lo, self.out_hi = out_lo, out_hi
+        self.rb_id_v = tk.IntVar(value=rb_id)
+        self.axis_v  = tk.StringVar(value=axis)
+        self.zero_v  = tk.StringVar(value=f"{zero:.3f}")
+        self.span_v  = tk.StringVar(value=f"{span:g}")
+        self.log_v   = tk.BooleanVar(value=log)
+        self.live_v  = tk.StringVar(value="-")
+
+    def rb_id(self) -> "int | None":
+        try:
+            return int(self.rb_id_v.get())
+        except (ValueError, tk.TclError):
+            return None
+
+    def axis_value(self, latest: dict, now: float) -> "float | None":
+        """This control's axis of its rigid body, or None if not fresh."""
+        sample = latest.get(self.rb_id())
+        if sample is None or now - sample[3] > STALE_AFTER_S:
+            return None
+        return sample["XYZ".index(self.axis_v.get())]
+
+    def map(self, value: float) -> float:
+        zero = _num(self.zero_v.get(), 0.0)
+        span = _num(self.span_v.get(), 1.0)
+        return map_axis(value - zero, 0.0, span, self.out_lo, self.out_hi,
+                        log=self.log_v.get())
+
+
 class ThereminClient:
     def __init__(self, root: tk.Tk, args) -> None:
         self.root = root
@@ -79,17 +122,15 @@ class ThereminClient:
         self._fps_n = 0
 
         # ---- Mapping ------------------------------------------------------
-        self.rb_id_v       = tk.IntVar(value=args.rigid_body_id)
-        self.seen_ids_v    = tk.StringVar(value="seen: -")
-        self.pos_v         = tk.StringVar(value="position: -")
-        self.follow_v      = tk.BooleanVar(value=True)
-        self.pitch_axis_v  = tk.StringVar(value="Y")
-        self.pitch_min_v   = tk.StringVar(value="0.0")
-        self.pitch_max_v   = tk.StringVar(value="2.0")
-        self.pitch_log_v   = tk.BooleanVar(value=True)
-        self.volume_axis_v = tk.StringVar(value="X")
-        self.volume_min_v  = tk.StringVar(value="-1.0")
-        self.volume_max_v  = tk.StringVar(value="1.0")
+        self.seen_ids_v = tk.StringVar(value="seen: -")
+        self.follow_v   = tk.BooleanVar(value=True)
+        self._latest: dict[int, tuple] = {}        # Tk-thread copy, for Set zero
+        self.pitch_ctl = AxisControl("Pitch", "Hz", PITCH_LO_HZ, PITCH_HI_HZ,
+                                     rb_id=args.pitch_rb, axis="Y",
+                                     zero=0.0, span=2.0, log=True)
+        self.volume_ctl = AxisControl("Volume", "", 0.0, 1.0,
+                                      rb_id=args.volume_rb, axis="X",
+                                      zero=-1.0, span=2.0)
 
         # ---- Theremin -----------------------------------------------------
         self.theremin = Theremin()
@@ -101,7 +142,7 @@ class ThereminClient:
         self.theremin.set(pitch=self.pitch_v.get(), volume=self.volume_v.get())
 
         root.title("NatNet theremin client")
-        root.geometry("640x760")
+        root.geometry("660x860")
         root.protocol("WM_DELETE_WINDOW", self._close)
         self._build_ui()
         self._refresh_therm_status()
@@ -141,39 +182,19 @@ class ThereminClient:
                  fg="#444").pack(side="left", padx=8)
 
         # --- Mapping ----------------------------------------------------
-        mp = tk.LabelFrame(self.root, text="Rigid body -> theremin mapping",
+        mp = tk.LabelFrame(self.root, text="Rigid bodies -> theremin mapping",
                            padx=8, pady=6)
         mp.pack(fill="x", padx=10, pady=4)
-        rr = tk.Frame(mp); rr.pack(fill="x", pady=2)
-        tk.Label(rr, text="Rigid body ID:").pack(side="left")
-        tk.Spinbox(rr, from_=1, to=999, width=5,
-                   textvariable=self.rb_id_v).pack(side="left", padx=4)
-        tk.Label(rr, textvariable=self.seen_ids_v, fg="#666").pack(side="left", padx=6)
-        tk.Checkbutton(rr, text="Follow rigid body", variable=self.follow_v
-                       ).pack(side="right")
-        tk.Label(mp, textvariable=self.pos_v, font=("Courier", 10),
-                 fg="#444", anchor="w").pack(fill="x", pady=(0, 4))
-
-        def axis_row(label, axis_var, min_var, max_var, extra=None):
-            row = tk.Frame(mp); row.pack(fill="x", pady=2)
-            tk.Label(row, text=label, width=11, anchor="w").pack(side="left")
-            tk.Label(row, text="axis").pack(side="left")
-            tk.OptionMenu(row, axis_var, "X", "Y", "Z").pack(side="left", padx=4)
-            tk.Label(row, text="from").pack(side="left", padx=(8, 2))
-            tk.Entry(row, textvariable=min_var, width=6,
-                     font=("Courier", 10)).pack(side="left")
-            tk.Label(row, text="to").pack(side="left", padx=2)
-            tk.Entry(row, textvariable=max_var, width=6,
-                     font=("Courier", 10)).pack(side="left")
-            tk.Label(row, text="m", fg="#666").pack(side="left", padx=2)
-            if extra:
-                extra(row)
-
-        axis_row("Pitch", self.pitch_axis_v, self.pitch_min_v, self.pitch_max_v,
-                 lambda row: tk.Checkbutton(row, text="musical (log) scale",
-                                            variable=self.pitch_log_v
-                                            ).pack(side="left", padx=8))
-        axis_row("Volume", self.volume_axis_v, self.volume_min_v, self.volume_max_v)
+        top = tk.Frame(mp); top.pack(fill="x", pady=(0, 2))
+        tk.Checkbutton(top, text="Follow rigid bodies", variable=self.follow_v
+                       ).pack(side="left")
+        tk.Label(top, textvariable=self.seen_ids_v, fg="#666").pack(side="left", padx=8)
+        tk.Button(top, text="Set both zeros here",
+                  command=lambda: (self._set_zero(self.pitch_ctl),
+                                   self._set_zero(self.volume_ctl))
+                  ).pack(side="right")
+        self._control_ui(mp, self.pitch_ctl, "lowest pitch")
+        self._control_ui(mp, self.volume_ctl, "silent")
 
         # --- Theremin ---------------------------------------------------
         th = tk.LabelFrame(self.root, text="Theremin (digital synth on this machine)",
@@ -213,6 +234,43 @@ class ThereminClient:
         self.log.tag_config("info", foreground="#444")
         self.log.tag_config("ok",   foreground="#0a6")
         self.log.tag_config("err",  foreground="#c33")
+
+    def _control_ui(self, parent, ctl: AxisControl, zero_means: str) -> None:
+        box = tk.LabelFrame(parent, text=ctl.name, padx=6, pady=4)
+        box.pack(fill="x", pady=3)
+        r1 = tk.Frame(box); r1.pack(fill="x")
+        tk.Label(r1, text="Rigid body").pack(side="left")
+        tk.Spinbox(r1, from_=1, to=999, width=4,
+                   textvariable=ctl.rb_id_v).pack(side="left", padx=(2, 10))
+        tk.Label(r1, text="axis").pack(side="left")
+        tk.OptionMenu(r1, ctl.axis_v, "X", "Y", "Z").pack(side="left", padx=(2, 10))
+        tk.Label(r1, text="span").pack(side="left")
+        tk.Entry(r1, textvariable=ctl.span_v, width=6,
+                 font=("Courier", 10)).pack(side="left", padx=2)
+        tk.Label(r1, text="m", fg="#666").pack(side="left")
+        if ctl.name == "Pitch":
+            tk.Checkbutton(r1, text="musical (log) scale",
+                           variable=ctl.log_v).pack(side="left", padx=(10, 0))
+        r2 = tk.Frame(box); r2.pack(fill="x", pady=(2, 0))
+        tk.Label(r2, text=f"zero ({zero_means})").pack(side="left")
+        tk.Entry(r2, textvariable=ctl.zero_v, width=8,
+                 font=("Courier", 10)).pack(side="left", padx=2)
+        tk.Label(r2, text="m", fg="#666").pack(side="left")
+        tk.Button(r2, text="Set zero here",
+                  command=lambda: self._set_zero(ctl)).pack(side="left", padx=8)
+        tk.Label(box, textvariable=ctl.live_v, font=("Courier", 10),
+                 fg="#444", anchor="w").pack(fill="x", pady=(2, 0))
+
+    def _set_zero(self, ctl: AxisControl) -> None:
+        """Make the rigid body's current position the control's zero."""
+        value = ctl.axis_value(self._latest, time.monotonic())
+        if value is None:
+            self._log(f"!  {ctl.name}: no data for rigid body {ctl.rb_id()} "
+                      "yet, so there's nothing to zero to", "err")
+            return
+        ctl.zero_v.set(f"{value:.3f}")
+        self._log(f"[map] {ctl.name} zero = {value:+.3f} m "
+                  f"(rigid body {ctl.rb_id()} {ctl.axis_v.get()})", "ok")
 
     def _slider(self, parent, label, lo, hi, var, apply) -> None:
         row = tk.Frame(parent); row.pack(fill="x", pady=2)
@@ -284,7 +342,8 @@ class ThereminClient:
         self._shutdown_client(client)
         self.conn_btn.config(text="Connect")
         self.nn_status_v.set("not connected")
-        self.pos_v.set("position: -")
+        for ctl in (self.pitch_ctl, self.volume_ctl):
+            ctl.live_v.set("-")
         for w in self._conn_widgets:
             w.config(state="normal")
         self._log("[natnet] disconnected", "info")
@@ -343,11 +402,12 @@ class ThereminClient:
             self._fps_n += self._rb_count
             self._rb_count = 0
 
-        # Callbacks per second for the tracked bodies (~ frame rate).
+        # Rigid body callbacks per second (all bodies).
         if now - self._fps_t0 >= 1.0:
             self._fps = self._fps_n / (now - self._fps_t0)
             self._fps_n, self._fps_t0 = 0, now
 
+        self._latest = latest
         ids = sorted(latest)
         self.seen_ids_v.set("seen: " + (", ".join(map(str, ids)) if ids else "-"))
 
@@ -356,36 +416,33 @@ class ThereminClient:
                 self.nn_status_v.set("no reply from server - is it streaming?")
             return
 
-        try:
-            target = int(self.rb_id_v.get())
-        except (ValueError, tk.TclError):
-            return
-        sample = latest.get(target)
-        if sample is None or now - sample[3] > STALE_AFTER_S:
-            self.nn_status_v.set(f"connected to {client.get_application_name()}; "
-                                 f"waiting for rigid body {target}")
-            return
-        self.nn_status_v.set(f"streaming from {client.get_application_name()} "
-                             f"@ ~{self._fps:.0f} Hz")
+        # Each control follows its own rigid body; update whichever have
+        # fresh data. Setting the slider vars fires their traces, which push
+        # the values into the synth and refresh the status line.
+        missing = []
+        for ctl, var in ((self.pitch_ctl, self.pitch_v),
+                         (self.volume_ctl, self.volume_v)):
+            value = ctl.axis_value(latest, now)
+            if value is None:
+                missing.append(ctl.rb_id())
+                ctl.live_v.set(f"waiting for rigid body {ctl.rb_id()}")
+                continue
+            out = ctl.map(value)
+            delta = value - _num(ctl.zero_v.get(), 0.0)
+            shown = f"{out:.1f} Hz" if ctl.unit == "Hz" else f"{out:.2f}"
+            ctl.live_v.set(f"{ctl.axis_v.get()} = {value:+.3f} m   "
+                           f"from zero {delta:+.3f} m   -> {shown}")
+            if self.follow_v.get():
+                var.set(out)
 
-        x, y, z, _ = sample
-        self.pos_v.set(f"position (id={target}):  X={x:+.3f}  Y={y:+.3f}  Z={z:+.3f} m")
-        if not self.follow_v.get():
-            return
-
-        coords = {"X": x, "Y": y, "Z": z}
-        pitch = map_axis(coords.get(self.pitch_axis_v.get(), y),
-                         _num(self.pitch_min_v.get(), 0.0),
-                         _num(self.pitch_max_v.get(), 2.0),
-                         PITCH_LO_HZ, PITCH_HI_HZ, log=self.pitch_log_v.get())
-        volume = map_axis(coords.get(self.volume_axis_v.get(), x),
-                          _num(self.volume_min_v.get(), -1.0),
-                          _num(self.volume_max_v.get(), 1.0),
-                          0.0, 1.0)
-        # Setting the slider vars fires their traces, which push the values
-        # into the synth and refresh the status line.
-        self.pitch_v.set(pitch)
-        self.volume_v.set(volume)
+        app = client.get_application_name()
+        if missing:
+            ids_txt = ", ".join(sorted({str(i) for i in missing}))
+            self.nn_status_v.set(f"connected to {app}; waiting for rigid body {ids_txt}")
+        else:
+            # Callbacks arrive once per rigid body per frame.
+            fps = self._fps / max(1, len(ids))
+            self.nn_status_v.set(f"streaming from {app} @ ~{fps:.0f} Hz")
 
     # ---- Theremin controls --------------------------------------------------
 
@@ -492,10 +549,18 @@ def main() -> None:
     p.add_argument("--unicast", action="store_true",
                    help="Use unicast instead of multicast (must match the server)")
     p.add_argument("--rigid-body-id", type=int, default=1,
-                   help="Streaming ID of the rigid body to follow (default: 1)")
+                   help="Streaming ID of the rigid body for both pitch and volume (default: 1)")
+    p.add_argument("--pitch-rb", type=int, default=None,
+                   help="Rigid body ID for pitch (default: --rigid-body-id)")
+    p.add_argument("--volume-rb", type=int, default=None,
+                   help="Rigid body ID for volume (default: --rigid-body-id)")
     p.add_argument("--no-connect", dest="connect", action="store_false",
                    help="Don't connect on startup; press Connect in the UI")
     args = p.parse_args()
+    if args.pitch_rb is None:
+        args.pitch_rb = args.rigid_body_id
+    if args.volume_rb is None:
+        args.volume_rb = args.rigid_body_id
 
     root = tk.Tk()
     ThereminClient(root, args)
