@@ -126,15 +126,26 @@ rate and which rigid body IDs have been seen.
 ## Sound
 
 The synth in `theremin.py` aims for a theremin-like voice rather than a test
-tone. The client's Theremin panel has two controls for it:
+tone. The client's **Sound** panel has six controls:
 
 | Control        | Default | What it does |
 |----------------|---------|--------------|
-| **Glide (ms)** | 40      | The voice eases toward each new pitch one sample at a time instead of jumping, which turns the stepped control updates into a smooth portamento and softens tracking jitter. 0 is instant; 100–300 ms sounds slow and swoopy. |
+| **Glide ms**   | 40      | The voice eases toward each new pitch one sample at a time instead of jumping, which turns the stepped control updates into a smooth portamento and softens tracking jitter. 0 is instant; 100–300 ms sounds slow and swoopy. |
 | **Brightness** | 0.5     | Adds harmonics (mostly the 2nd and 3rd) on top of the fundamental, like a real theremin's oscillator. 0 is a pure sine; 1 is the most voice- or violin-like. Loudness stays about the same at any setting. |
+| **Vibrato Hz** | 5.5     | Speed of the vibrato wobble. |
+| **Vibrato ¢**  | 15      | Vibrato depth in cents (±; 100 cents = 1 semitone). 0 turns it off. Like a player's vibrato, it fades in over about a third of a second once a note is held, and drops out while the pitch slides. |
+| **Reverb mix** | 0.25    | How much room sound to mix in. 0 is dry; 1 is reverb only. |
+| **Reverb s**   | 1.8     | How long the reverb tail rings (time to fade by 60 dB), from 0.2 s (small room) to 6 s (hall). |
 
-Volume always eases over about 10 ms, so it never clicks. Both controls can
-also be set on the command line with `--glide` and `--brightness`.
+Volume always eases over about 10 ms, so it never clicks. Real hands already
+wobble, so with live mocap you may want less vibrato than with the sample
+server's smooth animation. Every control can also be set on the command line,
+e.g. `--glide 120 --brightness 0.8 --vibrato-depth 25 --reverb-mix 0.4
+--reverb-decay 3`.
+
+The reverb convolves the voice with a synthetic room response (decaying,
+darkening noise) using partitioned FFT convolution, so it needs only numpy.
+A 6 s tail uses roughly a tenth of one CPU core's real-time budget.
 
 ## What the server streams
 

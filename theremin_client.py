@@ -138,13 +138,18 @@ class ThereminClient:
         self.pitch_v  = tk.DoubleVar(value=440.0)
         self.volume_v = tk.DoubleVar(value=0.7)
         self.on_v     = tk.BooleanVar(value=False)
-        self.glide_v  = tk.DoubleVar(value=args.glide)       # ms
-        self.bright_v = tk.DoubleVar(value=args.brightness)  # 0..1
+        # Sound shaping (synth only; not driven by NatNet).
+        self.glide_v     = tk.DoubleVar(value=args.glide)          # ms
+        self.bright_v    = tk.DoubleVar(value=args.brightness)     # 0..1
+        self.vib_rate_v  = tk.DoubleVar(value=args.vibrato_rate)   # Hz
+        self.vib_depth_v = tk.DoubleVar(value=args.vibrato_depth)  # cents
+        self.rev_mix_v   = tk.DoubleVar(value=args.reverb_mix)     # 0..1
+        self.rev_decay_v = tk.DoubleVar(value=args.reverb_decay)   # s
         self.therm_status_v = tk.StringVar()
         self.theremin.set(pitch=self.pitch_v.get(), volume=self.volume_v.get())
 
         root.title("NatNet theremin client")
-        root.geometry("660x860")
+        root.geometry("680x880")
         root.protocol("WM_DELETE_WINDOW", self._close)
         self._build_ui()
         self._refresh_therm_status()
@@ -225,15 +230,27 @@ class ThereminClient:
                      lambda v: self._to_synth(pitch=v))
         self._slider(th, "Volume", 0.0, 1.0, self.volume_v,
                      lambda v: self._to_synth(volume=v))
-        tone = tk.Frame(th); tone.pack(fill="x", pady=(6, 0))
-        tk.Label(tone, text="Sound: glide smooths pitch changes (0 = instant); "
-                 "brightness adds harmonics (0 = pure sine)",
-                 fg="#666", anchor="w").pack(fill="x")
-        self._slider(th, "Glide (ms)", 0.0, 300.0, self.glide_v,
-                     lambda v: self.theremin.set(glide_ms=v), fmt="{:.0f}",
-                     resolution=1.0)
-        self._slider(th, "Brightness", 0.0, 1.0, self.bright_v,
-                     lambda v: self.theremin.set(brightness=v))
+
+        # --- Sound shaping: two columns to keep the window compact -------
+        snd = tk.LabelFrame(self.root, text="Sound", padx=8, pady=4)
+        snd.pack(fill="x", padx=10, pady=4)
+        snd.columnconfigure(1, weight=1)
+        snd.columnconfigure(4, weight=1)
+        set_ = self.theremin.set
+        cells = [
+            ("Glide ms",    0.0, 300.0, self.glide_v,     lambda v: set_(glide_ms=v),       "{:.0f}", 1.0),
+            ("Brightness",  0.0, 1.0,   self.bright_v,    lambda v: set_(brightness=v),     "{:.2f}", 0.01),
+            ("Vibrato Hz",  0.0, 10.0,  self.vib_rate_v,  lambda v: set_(vibrato_hz=v),     "{:.1f}", 0.1),
+            ("Vibrato ¢",   0.0, 60.0,  self.vib_depth_v, lambda v: set_(vibrato_cents=v),  "{:.0f}", 1.0),
+            ("Reverb mix",  0.0, 1.0,   self.rev_mix_v,   lambda v: set_(reverb_mix=v),     "{:.2f}", 0.01),
+            ("Reverb s",    0.2, 6.0,   self.rev_decay_v, lambda v: set_(reverb_decay_s=v), "{:.1f}", 0.1),
+        ]
+        for i, cell in enumerate(cells):
+            self._grid_slider(snd, i // 2, (i % 2) * 3, *cell)
+        tk.Label(snd, text="glide 0 = instant · brightness 0 = pure sine · "
+                 "vibrato ¢ 0 = off (fades in on held notes) · reverb s = tail length",
+                 fg="#666", anchor="w", justify="left", wraplength=560
+                 ).grid(row=3, column=0, columnspan=6, sticky="w")
 
         # --- Log --------------------------------------------------------
         lf = tk.LabelFrame(self.root, text="Log", padx=8, pady=6)
@@ -282,6 +299,27 @@ class ThereminClient:
         ctl.zero_v.set(f"{value:.3f}")
         self._log(f"[map] {ctl.name} zero = {value:+.3f} m "
                   f"(rigid body {ctl.rb_id()} {ctl.axis_v.get()})", "ok")
+
+    def _grid_slider(self, parent, row, col, label, lo, hi, var, apply,
+                     fmt, resolution) -> None:
+        """Compact label | slider | value cell for the Sound panel."""
+        tk.Label(parent, text=label, anchor="w", width=10
+                 ).grid(row=row, column=col, sticky="w")
+        tk.Scale(parent, variable=var, from_=lo, to=hi, resolution=resolution,
+                 orient="horizontal", showvalue=False
+                 ).grid(row=row, column=col + 1, sticky="ew", padx=4)
+        val = tk.Label(parent, width=5, anchor="e", font=("Courier", 10))
+        val.grid(row=row, column=col + 2, sticky="e", padx=(0, 10))
+
+        def on_change(*_):
+            try:
+                v = float(var.get())
+            except (ValueError, tk.TclError):
+                return
+            val.config(text=fmt.format(v))
+            apply(v)
+        var.trace_add("write", on_change)
+        on_change()
 
     def _slider(self, parent, label, lo, hi, var, apply, fmt="{:.2f}",
                 resolution=None) -> None:
@@ -571,6 +609,14 @@ def main() -> None:
                    help="Pitch glide time in ms; 0 = instant (default: 40)")
     p.add_argument("--brightness", type=float, default=0.5,
                    help="Tone brightness 0..1; 0 = pure sine (default: 0.5)")
+    p.add_argument("--vibrato-rate", type=float, default=5.5,
+                   help="Vibrato rate in Hz (default: 5.5)")
+    p.add_argument("--vibrato-depth", type=float, default=15.0,
+                   help="Vibrato depth in cents; 0 = off (default: 15)")
+    p.add_argument("--reverb-mix", type=float, default=0.25,
+                   help="Reverb mix 0..1; 0 = dry (default: 0.25)")
+    p.add_argument("--reverb-decay", type=float, default=1.8,
+                   help="Reverb tail length in seconds (default: 1.8)")
     p.add_argument("--no-connect", dest="connect", action="store_false",
                    help="Don't connect on startup; press Connect in the UI")
     args = p.parse_args()

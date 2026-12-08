@@ -5,10 +5,10 @@
 theremin.py - Tiny digital theremin synth.
 
 Plays a continuous tone at the current pitch and volume on the default audio
-output device. The pitch, volume, on/off, glide and brightness can be changed
-at any time from any thread (lock-protected).
+output device. Every setting can be changed at any time from any thread
+(lock-protected).
 
-Two things make it sound like a theremin rather than a test tone:
+What makes it sound like a theremin rather than a test tone:
 
 * Glide: the synth eases toward each new pitch one sample at a time (in
   log-frequency, so every interval takes the same time) instead of jumping
@@ -19,6 +19,12 @@ Two things make it sound like a theremin rather than a test tone:
   a real theremin's slightly distorted oscillator. Brightness 0 is a pure
   sine; higher values sound more voice- or violin-like. The mix is scaled so
   loudness stays about the same at any brightness.
+* Vibrato: a gentle pitch wobble (rate in Hz, depth in cents) that, like a
+  player's, only fades in once a note is held and drops out while the pitch
+  is sliding.
+* Reverb: the voice is convolved with a synthetic room response (decaying,
+  darkening noise) and mixed back in. Partitioned FFT convolution keeps a
+  multi-second tail cheap enough for real time with numpy alone.
 
 Uses sounddevice + numpy when available; falls back to a silent stub
 otherwise (the rest of the app keeps working — you just hear nothing).
@@ -35,13 +41,104 @@ import threading
 # and 3rd, falling off quickly: a warm, vocal theremin-like spectrum.
 HARMONICS = (0.45, 0.30, 0.12, 0.08, 0.05, 0.03)
 
-AMP_SMOOTH_MS = 10.0   # volume / on-off easing; short enough to feel instant
+AMP_SMOOTH_MS = 10.0        # volume / on-off easing; short enough to feel instant
+VIBRATO_SETTLE_MS = 350.0   # how quickly vibrato fades back in on a held note
+VIBRATO_MOVING_SEMITONES = 0.5  # gliding farther than this = "moving", no vibrato
+REVERB_BLOCK = 512          # partition size for the convolution reverb
+# Wet level relative to dry. A room boosts some pitches and cuts others, so
+# at full level a steady tone through the reverb averages ~3 dB louder than
+# dry; this brings the mix back to about the dry loudness with headroom.
+REVERB_WET_GAIN = 0.6
+
+
+class Reverb:
+    """Mono convolution reverb (uniformly partitioned, overlap-save).
+
+    The impulse response is synthetic: noise with an exponential decay that
+    reaches -60 dB after `decay_s`, getting darker as it decays (like air and
+    walls absorbing highs), after a short pre-delay. It is normalised to unit
+    energy, so a steady tone comes out of the reverb at roughly the level it
+    went in. Not thread-safe by itself; Theremin calls it from the audio
+    thread and swaps impulse responses under its lock.
+    """
+
+    def __init__(self, np, sample_rate: int, decay_s: float) -> None:
+        self.np = np
+        self.sr = sample_rate
+        self.n = REVERB_BLOCK
+        self._in = np.zeros(0)          # input waiting for a full block
+        self._out = np.zeros(self.n)    # wet output ready to play (1 block latency)
+        self._prev = np.zeros(self.n)   # previous input block (overlap-save)
+        self._fdl = None                # frequency-domain delay line
+        self._quiet_blocks = 0
+        self.H = self.make_partitions(decay_s)
+
+    def make_partitions(self, decay_s: float):
+        """Build the impulse response for `decay_s` and return its spectra,
+        one row per REVERB_BLOCK-long partition."""
+        np, sr, n = self.np, self.sr, self.n
+        decay_s = max(0.1, float(decay_s))
+        length = int(decay_s * sr)
+        t = np.arange(length) / sr
+        rng = np.random.default_rng(7)          # same room every time
+        bright = rng.standard_normal(length)
+        # A short moving average darkens the noise; crossfade from bright to
+        # dark over the tail.
+        dark = np.convolve(rng.standard_normal(length), np.ones(8) / 8.0, "same") * 2.8
+        fade = np.clip(t / (0.5 * decay_s), 0.0, 1.0)
+        ir = ((1.0 - fade) * bright + fade * dark) * np.exp(-6.9 * t / decay_s)
+        predelay = int(0.012 * sr)
+        ir = np.concatenate([np.zeros(predelay), ir])
+        ir /= math.sqrt(float(np.sum(ir * ir)))  # unit energy
+        parts = -(-len(ir) // n)
+        ir = np.concatenate([ir, np.zeros(parts * n - len(ir))]).reshape(parts, n)
+        padded = np.concatenate([ir, np.zeros((parts, n))], axis=1)
+        return np.fft.rfft(padded, axis=1)       # (parts, n + 1)
+
+    def process(self, x, H):
+        """Feed `x` (any length) through the reverb; returns the same number
+        of wet samples."""
+        np, n = self.np, self.n
+        if self._fdl is None or self._fdl.shape != H.shape:
+            # New impulse response length: keep what history fits.
+            fdl = np.zeros(H.shape, dtype=complex)
+            if self._fdl is not None:
+                k = min(len(fdl), len(self._fdl))
+                fdl[:k] = self._fdl[:k]
+            self._fdl = fdl
+        self._in = np.concatenate([self._in, x])
+        produced = [self._out]
+        while len(self._in) >= n:
+            block, self._in = self._in[:n], self._in[n:]
+            if not block.any():
+                self._quiet_blocks += 1
+            else:
+                self._quiet_blocks = 0
+            if self._quiet_blocks > len(H) + 1:
+                # The tail has fully died out; skip the FFTs. The delay line
+                # would hold only silence by now, so clear it (otherwise old
+                # audio would echo back when sound resumes).
+                if self._quiet_blocks == len(H) + 2:
+                    self._fdl[:] = 0
+                self._prev = block
+                produced.append(np.zeros(n))
+                continue
+            spec = np.fft.rfft(np.concatenate([self._prev, block]))
+            self._prev = block
+            self._fdl = np.roll(self._fdl, 1, axis=0)
+            self._fdl[0] = spec
+            y = np.fft.irfft(np.einsum("pk,pk->k", self._fdl, H), 2 * n)
+            produced.append(y[n:])
+        out = np.concatenate(produced)
+        self._out = out[len(x):]
+        return out[:len(x)]
 
 
 class Theremin:
     """
     Theremin voice. Construct one, then call set(pitch=..., volume=...,
-    on=..., glide_ms=..., brightness=...) to update it live. Always call
+    on=..., glide_ms=..., brightness=..., vibrato_hz=..., vibrato_cents=...,
+    reverb_mix=..., reverb_decay_s=...) to update it live. Always call
     close() when done.
 
     Attributes after construction:
@@ -58,10 +155,18 @@ class Theremin:
         self.on = False
         self.glide_ms = 40.0          # pitch easing time constant
         self.brightness = 0.5         # 0 = pure sine .. 1 = brightest
+        self.vibrato_hz = 5.5         # wobble rate
+        self.vibrato_cents = 15.0     # wobble depth (+/-); 0 = off
+        self.reverb_mix = 0.25        # 0 = dry .. 1 = all reverb
+        self.reverb_decay_s = 1.8     # time for the tail to fall by 60 dB
         # Audio-thread state: where the voice actually is right now.
         self._phase = 0.0
         self._log_f = math.log(self.pitch)
         self._amp = 0.0
+        self._vib_phase = 0.0
+        self._vib_amount = 0.0        # 0..1, how much vibrato is faded in
+        self._reverb = None
+        self._reverb_H = None         # impulse response in use (swapped under lock)
         self._lock = threading.Lock()
         self._stream = None
         self.available = False
@@ -83,6 +188,8 @@ class Theremin:
 
         self._sd = sd
         self._np = np
+        self._reverb = Reverb(np, sample_rate, self.reverb_decay_s)
+        self._reverb_H = self._reverb.H
         if not start_stream:          # render() only, e.g. for tests
             self.backend = "no stream (render only)"
             return
@@ -113,7 +220,18 @@ class Theremin:
             volume: float | None = None,
             on: bool | None = None,
             glide_ms: float | None = None,
-            brightness: float | None = None) -> None:
+            brightness: float | None = None,
+            vibrato_hz: float | None = None,
+            vibrato_cents: float | None = None,
+            reverb_mix: float | None = None,
+            reverb_decay_s: float | None = None) -> None:
+        # Building a new impulse response takes a few ms; do it outside the
+        # lock so the audio thread never waits on it.
+        new_H = None
+        if (reverb_decay_s is not None and self._reverb is not None
+                and abs(float(reverb_decay_s) - self.reverb_decay_s) > 1e-3):
+            reverb_decay_s = max(0.2, min(6.0, float(reverb_decay_s)))
+            new_H = self._reverb.make_partitions(reverb_decay_s)
         with self._lock:
             if pitch is not None:
                 self.pitch = max(20.0, min(20000.0, float(pitch)))
@@ -125,6 +243,15 @@ class Theremin:
                 self.glide_ms = max(0.0, min(2000.0, float(glide_ms)))
             if brightness is not None:
                 self.brightness = max(0.0, min(1.0, float(brightness)))
+            if vibrato_hz is not None:
+                self.vibrato_hz = max(0.0, min(15.0, float(vibrato_hz)))
+            if vibrato_cents is not None:
+                self.vibrato_cents = max(0.0, min(100.0, float(vibrato_cents)))
+            if reverb_mix is not None:
+                self.reverb_mix = max(0.0, min(1.0, float(reverb_mix)))
+            if new_H is not None:
+                self.reverb_decay_s = reverb_decay_s
+                self._reverb_H = new_H
 
     def snapshot(self) -> tuple[float, float, bool]:
         with self._lock:
@@ -150,21 +277,28 @@ class Theremin:
         n = np.arange(1, frames + 1, dtype=np.float64)
         return target + (start - target) * np.exp(-n / (tau_ms * 1e-3 * self.sample_rate))
 
-    def render(self, frames: int):
-        """Return the next `frames` mono samples as float64 (needs numpy)."""
-        np = self._np
-        with self._lock:
-            target_log_f = math.log(self.pitch)
-            target_amp = (self.volume * self.max_amp) if self.on else 0.0
-            glide_ms, bright = self.glide_ms, self.brightness
-
+    def _voice(self, frames: int, target_log_f, target_amp, glide_ms, bright,
+               vib_hz, vib_cents):
+        """Dry theremin voice: glide + vibrato + harmonics."""
+        np, sr = self._np, self.sample_rate
         log_f = self._ease(self._log_f, target_log_f, frames, glide_ms)
         amp = self._ease(self._amp, target_amp, frames, AMP_SMOOTH_MS)
         self._log_f, self._amp = float(log_f[-1]), float(amp[-1])
 
+        # Vibrato fades in on held notes and out while the pitch is moving.
+        moving = abs(target_log_f - self._log_f) > VIBRATO_MOVING_SEMITONES * math.log(2) / 12
+        vib_amt = self._ease(self._vib_amount, 0.0 if moving else 1.0,
+                             frames, VIBRATO_SETTLE_MS)
+        self._vib_amount = float(vib_amt[-1])
+        n = np.arange(frames, dtype=np.float64)
+        lfo_phase = self._vib_phase + (2.0 * math.pi * vib_hz / sr) * n
+        self._vib_phase = float((lfo_phase[-1] + 2.0 * math.pi * vib_hz / sr) % (2.0 * math.pi))
+        if vib_cents > 0.0:
+            log_f = log_f + (vib_cents / 1200.0 * math.log(2)) * vib_amt * np.sin(lfo_phase)
+
         # Integrate frequency into phase so pitch slides stay continuous.
         freq = np.exp(log_f)
-        inc = (2.0 * math.pi / self.sample_rate) * freq
+        inc = (2.0 * math.pi / sr) * freq
         phase = self._phase + np.cumsum(inc) - inc
         self._phase = float((phase[-1] + inc[-1]) % (2.0 * math.pi))
 
@@ -172,9 +306,9 @@ class Theremin:
             return np.zeros(frames)        # silent: skip the trig
 
         wave = np.sin(phase)
-        norm = 1.0
         if bright > 0.0:
-            nyquist_guard = 0.45 * self.sample_rate
+            norm = 1.0
+            nyquist_guard = 0.45 * sr
             f_max = float(freq.max())
             for h, level in enumerate(HARMONICS, start=2):
                 if h * f_max >= nyquist_guard:
@@ -184,6 +318,25 @@ class Theremin:
                 norm += a * a
             wave /= math.sqrt(norm)        # keep loudness (RMS) about constant
         return wave * amp
+
+    def render(self, frames: int):
+        """Return the next `frames` mono samples as float64 (needs numpy)."""
+        np = self._np
+        with self._lock:
+            target_log_f = math.log(self.pitch)
+            target_amp = (self.volume * self.max_amp) if self.on else 0.0
+            params = (self.glide_ms, self.brightness,
+                      self.vibrato_hz, self.vibrato_cents)
+            mix, H = self.reverb_mix, self._reverb_H
+
+        dry = self._voice(frames, target_log_f, target_amp, *params)
+        # Always run the reverb (even at mix 0 or when silent) so its tail
+        # and history stay consistent; it skips work once fully quiet.
+        wet = self._reverb.process(dry, H)
+        # Equal-power crossfade keeps the overall level steady as mix moves.
+        out = (math.cos(mix * math.pi / 2) * dry
+               + math.sin(mix * math.pi / 2) * REVERB_WET_GAIN * wet)
+        return np.clip(out, -1.0, 1.0)
 
     # ---- sounddevice callback (runs on the audio thread) ----
 
