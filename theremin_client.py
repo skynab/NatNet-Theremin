@@ -33,11 +33,12 @@ them the UI still works and shows a NO SOUND banner.
 
 import argparse
 import math
-import queue
 import threading
 import time
 import tkinter as tk
 from tkinter import scrolledtext
+
+from typing import NamedTuple
 
 from natnet import NatNetClient
 from theremin import Theremin
@@ -60,6 +61,22 @@ def map_axis(value: float, in_min: float, in_max: float,
         # Equal distance = equal musical interval, like a real theremin.
         return out_min * math.exp(t * math.log(out_max / out_min))
     return out_min + t * (out_max - out_min)
+
+
+class MapConfig(NamedTuple):
+    """Plain, immutable copy of one control's mapping settings, so the
+    NatNet thread can map positions without touching Tk variables."""
+    rb_id: int
+    axis: int            # 0 = X, 1 = Y, 2 = Z
+    zero: float
+    span: float
+    out_lo: float
+    out_hi: float
+    log: bool
+
+    def apply(self, value: float) -> float:
+        return map_axis(value - self.zero, 0.0, self.span,
+                        self.out_lo, self.out_hi, log=self.log)
 
 
 class AxisControl:
@@ -91,11 +108,18 @@ class AxisControl:
             return None
         return sample["XYZ".index(self.axis_v.get())]
 
+    def config(self) -> "MapConfig | None":
+        """Snapshot the settings (Tk thread only); None if the ID is invalid."""
+        rb_id = self.rb_id()
+        if rb_id is None:
+            return None
+        return MapConfig(rb_id, "XYZ".index(self.axis_v.get()),
+                         _num(self.zero_v.get(), 0.0), _num(self.span_v.get(), 1.0),
+                         self.out_lo, self.out_hi, bool(self.log_v.get()))
+
     def map(self, value: float) -> float:
-        zero = _num(self.zero_v.get(), 0.0)
-        span = _num(self.span_v.get(), 1.0)
-        return map_axis(value - zero, 0.0, span, self.out_lo, self.out_hi,
-                        log=self.log_v.get())
+        cfg = self.config()
+        return cfg.apply(value) if cfg else self.out_lo
 
 
 class ThereminClient:
@@ -135,6 +159,13 @@ class ThereminClient:
         # ---- Theremin -----------------------------------------------------
         self.theremin = Theremin()
         self._testing = False          # True while Test Sound owns the synth
+        # Mapping used by the NatNet thread to drive the synth directly at
+        # stream rate: (pitch MapConfig, volume MapConfig), or None when not
+        # following the stream. Republished by the Tk thread every tick;
+        # swapping a tuple reference is atomic, so no lock is needed.
+        self._live_map: "tuple | None" = None
+        self._ui_echo = False          # True while _tick mirrors values onto sliders
+        self._direct_n = 0             # synth updates from the NatNet thread
         self.pitch_v  = tk.DoubleVar(value=440.0)
         self.volume_v = tk.DoubleVar(value=0.7)
         self.on_v     = tk.BooleanVar(value=False)
@@ -411,6 +442,7 @@ class ThereminClient:
         self._log(f"[natnet] connecting server={server} client={local} ({mode})", "info")
 
     def _disconnect(self) -> None:
+        self._live_map = None
         client, self._nn = self._nn, None
         self._shutdown_client(client)
         self.conn_btn.config(text="Connect")
@@ -454,6 +486,22 @@ class ThereminClient:
             self._rb_latest[int(new_id)] = sample
             self._rb_count += 1
 
+        # Drive the synth right here, at stream rate (120 Hz from Motive),
+        # instead of waiting up to a UI tick: lower latency, finer motion.
+        live = self._live_map
+        if live is None or self._testing:
+            return
+        pitch_cfg, volume_cfg = live
+        rb = int(new_id)
+        kw = {}
+        if pitch_cfg is not None and rb == pitch_cfg.rb_id:
+            kw["pitch"] = pitch_cfg.apply(sample[pitch_cfg.axis])
+        if volume_cfg is not None and rb == volume_cfg.rb_id:
+            kw["volume"] = volume_cfg.apply(sample[volume_cfg.axis])
+        if kw:
+            self.theremin.set(**kw)
+            self._direct_n += 1
+
     # ---- Main-thread update loop -------------------------------------------
 
     def _tick(self) -> None:
@@ -482,6 +530,9 @@ class ThereminClient:
             self._fps_n, self._fps_t0 = 0, now
 
         self._latest = latest
+        # Publish the current mapping for the NatNet thread.
+        self._live_map = ((self.pitch_ctl.config(), self.volume_ctl.config())
+                          if self.follow_v.get() else None)
         ids = sorted(latest)
         self.seen_ids_v.set("seen: " + (", ".join(map(str, ids)) if ids else "-"))
 
@@ -490,9 +541,10 @@ class ThereminClient:
                 self.nn_status_v.set("no reply from server - is it streaming?")
             return
 
-        # Each control follows its own rigid body; update whichever have
-        # fresh data. Setting the slider vars fires their traces, which push
-        # the values into the synth and refresh the status line.
+        # Each control follows its own rigid body. The NatNet thread has
+        # already sent these values to the synth; here we only mirror them
+        # onto the sliders and readouts (_ui_echo stops the slider traces
+        # from sending a staler copy back to the synth).
         missing = []
         for ctl, var in ((self.pitch_ctl, self.pitch_v),
                          (self.volume_ctl, self.volume_v)):
@@ -507,7 +559,11 @@ class ThereminClient:
             ctl.live_v.set(f"{ctl.axis_v.get()} = {value:+.3f} m   "
                            f"from zero {delta:+.3f} m   -> {shown}")
             if self.follow_v.get():
-                var.set(out)
+                self._ui_echo = True
+                try:
+                    var.set(out)
+                finally:
+                    self._ui_echo = False
 
         app = client.get_application_name()
         if missing:
@@ -535,8 +591,9 @@ class ThereminClient:
 
     def _to_synth(self, **kw) -> None:
         """Slider -> synth, except while Test Sound holds the synth at its
-        fixed beep (otherwise the stream would overwrite it within a tick)."""
-        if not self._testing:
+        fixed beep, and except when the slider only moved because _tick is
+        mirroring the stream (the NatNet thread already set the synth)."""
+        if not self._testing and not self._ui_echo:
             self.theremin.set(**kw)
 
     def _test_sound(self) -> None:

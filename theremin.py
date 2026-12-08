@@ -10,6 +10,11 @@ output device. Every setting can be changed at any time from any thread
 
 What makes it sound like a theremin rather than a test tone:
 
+* Volume curve: the 0..1 volume is a loudness control, not a raw amplitude.
+  Hearing is roughly logarithmic, so a straight amplitude ramp crams most of
+  the audible change into the quiet end. Amplitude = volume ** 1.66 (Stevens'
+  loudness exponent) makes 0.5 sound about half as loud as 1.0, so swells
+  feel even across the whole hand movement.
 * Glide: the synth eases toward each new pitch one sample at a time (in
   log-frequency, so every interval takes the same time) instead of jumping
   whenever a new value arrives. That turns 50 Hz control updates into a
@@ -44,6 +49,11 @@ import threading
 # Relative level of harmonics 2, 3, 4, ... at brightness 1.0. Strong 2nd
 # and 3rd, falling off quickly: a warm, vocal theremin-like spectrum.
 HARMONICS = (0.45, 0.30, 0.12, 0.08, 0.05, 0.03)
+
+# Amplitude = volume ** VOLUME_EXPONENT. Perceived loudness grows roughly as
+# amplitude ** 0.6, so this exponent (1 / 0.6) makes the volume control
+# perceptually linear: 0.5 -> about -10 dB, i.e. half as loud.
+VOLUME_EXPONENT = 1.66
 
 AMP_SMOOTH_MS = 10.0        # volume / on-off easing; short enough to feel instant
 VIBRATO_SETTLE_MS = 350.0   # how quickly vibrato fades back in on a held note
@@ -358,7 +368,8 @@ class Theremin:
         np = self._np
         with self._lock:
             target_log_f = self._target_log_f()
-            target_amp = (self.volume * self.max_amp) if self.on else 0.0
+            target_amp = ((self.volume ** VOLUME_EXPONENT) * self.max_amp
+                          if self.on else 0.0)
             params = (self.glide_ms, self.brightness,
                       self.vibrato_hz, self.vibrato_cents)
             mix, H = self.reverb_mix, self._reverb_H

@@ -118,6 +118,11 @@ and press **Set zero here** for pitch, volume, or **Set both zeros here**.
 Moving away from that point by up to the span raises the pitch or volume;
 going past the zero in the other direction stays at the bottom of the range.
 
+Positions go straight from the NatNet receive thread to the synth as each
+frame arrives (120 Hz from Motive), rather than waiting for the UI, which
+refreshes the sliders and readouts 50 times a second. That keeps the lag
+from hand to sound low and captures fine hand movement.
+
 Under each control, a live line shows the axis value, the distance from zero,
 and the resulting output. Untick **Follow rigid bodies** to play with the
 client's own Pitch / Volume sliders instead. The status line shows the frame
@@ -146,7 +151,10 @@ a boundary, it only changes note once the pitch is clearly past the halfway
 point (0.15 semitone of hysteresis). Turn it on from the start with
 `--lock-notes`.
 
-Volume always eases over about 10 ms, so it never clicks. Real hands already
+**Volume is perceptual.** The 0–1 volume controls loudness, not raw
+amplitude: amplitude = volume^1.66, which follows how hearing works, so 0.5
+sounds about half as loud as 1.0 (−10 dB) and swells feel even across the
+whole hand movement. Volume always eases over about 10 ms, so it never clicks. Real hands already
 wobble, so with live mocap you may want less vibrato than with the sample
 server's smooth animation. Every control can also be set on the command line,
 e.g. `--glide 120 --brightness 0.8 --vibrato-depth 25 --reverb-mix 0.4
