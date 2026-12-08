@@ -8,7 +8,7 @@ Connects to a NatNet server (OptiTrack Motive, or natnet_server.py from this
 repo) with the vendored Python NatNetClient, picks one rigid body, and maps
 its position onto the theremin:
 
-* one axis -> pitch  (default: Y, 0..2 m -> 80..2000 Hz, musical/log scale)
+* one axis -> pitch  (default: Y, 0..2 m -> 220..2000 Hz, musical/log scale)
 * one axis -> volume (default: X, -1..1 m -> 0..1)
 
 Everything is editable live in the UI. The theremin's on/off switch, the
@@ -35,7 +35,9 @@ from tkinter import scrolledtext
 from natnet import NatNetClient
 from theremin import Theremin
 
-PITCH_LO_HZ, PITCH_HI_HZ = 80.0, 2000.0
+# 220 Hz (A3) floor: pure sine tones much lower than this are hard to hear on
+# laptop speakers and headphones at normal volume.
+PITCH_LO_HZ, PITCH_HI_HZ = 220.0, 2000.0
 TICK_MS = 20                 # UI / theremin update period (50 Hz)
 STALE_AFTER_S = 1.0          # no data for this long -> "waiting for data"
 
@@ -91,6 +93,7 @@ class ThereminClient:
 
         # ---- Theremin -----------------------------------------------------
         self.theremin = Theremin()
+        self._testing = False          # True while Test Sound owns the synth
         self.pitch_v  = tk.DoubleVar(value=440.0)
         self.volume_v = tk.DoubleVar(value=0.7)
         self.on_v     = tk.BooleanVar(value=False)
@@ -196,9 +199,9 @@ class ThereminClient:
                  fg="#444", anchor="w").pack(fill="x")
 
         self._slider(th, "Pitch (Hz)", PITCH_LO_HZ, PITCH_HI_HZ, self.pitch_v,
-                     lambda v: self.theremin.set(pitch=v))
+                     lambda v: self._to_synth(pitch=v))
         self._slider(th, "Volume", 0.0, 1.0, self.volume_v,
-                     lambda v: self.theremin.set(volume=v))
+                     lambda v: self._to_synth(volume=v))
 
         # --- Log --------------------------------------------------------
         lf = tk.LabelFrame(self.root, text="Log", padx=8, pady=6)
@@ -399,14 +402,24 @@ class ThereminClient:
         else:
             self._log(f"[theremin] {'ON' if on else 'OFF'}", "ok")
 
+    def _to_synth(self, **kw) -> None:
+        """Slider -> synth, except while Test Sound holds the synth at its
+        fixed beep (otherwise the stream would overwrite it within a tick)."""
+        if not self._testing:
+            self.theremin.set(**kw)
+
     def _test_sound(self) -> None:
         """Play a 1-second 440 Hz beep so you can confirm audio works."""
-        prev_pitch, prev_vol, prev_on = self.theremin.snapshot()
+        if self._testing:
+            return
+        self._testing = True
         self.theremin.set(pitch=440.0, volume=0.7, on=True)
         self._log("[theremin] Test Sound: 440 Hz for 1 second", "ok")
 
         def restore():
-            # Restore the user's on/off; pitch/volume may have moved since.
+            # Back to the sliders and the user's on/off; the sliders may have
+            # moved (e.g. following the stream) during the beep.
+            self._testing = False
             self.theremin.set(pitch=self.pitch_v.get(), volume=self.volume_v.get(),
                               on=self.on_v.get())
         self.root.after(1000, restore)
@@ -457,6 +470,19 @@ def _num(s: str, default: float) -> float:
         return default
 
 
+def bring_to_front(root) -> None:
+    """Raise a new Tk window above other apps. On macOS a Tk window started
+    from a terminal or script can open *behind* the active app, where it's
+    easy to miss and clicks go elsewhere. Briefly pin it on top, then let go."""
+    root.lift()
+    try:
+        root.attributes("-topmost", True)
+        root.after(500, lambda: root.attributes("-topmost", False))
+    except Exception:
+        pass
+    root.focus_force()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="NatNet-driven digital theremin")
     p.add_argument("--server", default="127.0.0.1",
@@ -473,6 +499,7 @@ def main() -> None:
 
     root = tk.Tk()
     ThereminClient(root, args)
+    bring_to_front(root)
     root.mainloop()
 
 

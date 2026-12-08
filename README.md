@@ -92,7 +92,7 @@ python3 theremin_client.py --server 192.168.1.10 --client 192.168.1.20
 
 | Theremin | Default source           | Output range                      |
 |----------|--------------------------|-----------------------------------|
-| Pitch    | Y axis, 0 … 2 m          | 80 … 2000 Hz, musical (log) scale |
+| Pitch    | Y axis, 0 … 2 m          | 220 … 2000 Hz, musical (log) scale |
 | Volume   | X axis, −1 … 1 m         | 0 … 1                             |
 
 Axes and ranges can be changed live. Inverted ranges (e.g. `2.0` to `0.0`)

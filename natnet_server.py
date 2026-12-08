@@ -699,6 +699,19 @@ class ServerApp:
         self.root.destroy()
 
 
+def bring_to_front(root) -> None:
+    """Raise a new Tk window above other apps. On macOS a Tk window started
+    from a terminal or script can open *behind* the active app, where it's
+    easy to miss and clicks go elsewhere. Briefly pin it on top, then let go."""
+    root.lift()
+    try:
+        root.attributes("-topmost", True)
+        root.after(500, lambda: root.attributes("-topmost", False))
+    except Exception:
+        pass
+    root.focus_force()
+
+
 def main():
     p = argparse.ArgumentParser(description="Minimal NatNet 4.5 server (Motive stand-in).")
     p.add_argument("--server-ip", default="127.0.0.1",
@@ -732,6 +745,7 @@ def main():
     import tkinter as tk
     root = tk.Tk()
     ServerApp(root, args)
+    bring_to_front(root)
     root.mainloop()
 
 
