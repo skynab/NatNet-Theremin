@@ -1,0 +1,5 @@
+# Only needed for the theremin to make sound. The NatNet client/server code
+# uses just the Python standard library (plus Tkinter, which ships with it).
+# Install with:    pip install -r requirements.txt
+sounddevice>=0.4
+numpy>=1.20
