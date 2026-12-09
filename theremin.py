@@ -38,6 +38,9 @@ What makes it sound like a theremin rather than a test tone:
   darkening noise) and mixed back in. Partitioned FFT convolution keeps a
   multi-second tail cheap enough for real time with numpy alone.
 
+The last few hundred ms of output are kept in a ring buffer (scope()) so a
+visualizer can draw exactly what is being played.
+
 Uses sounddevice + numpy when available; falls back to a silent stub
 otherwise (the rest of the app keeps working — you just hear nothing).
 
@@ -82,6 +85,9 @@ SCALES = {
 CHROMATIC = "Chromatic (all notes)"
 
 REVERB_BLOCK = 512          # partition size for the convolution reverb
+# How many of the newest output samples to keep for a visualizer (~370 ms at
+# 44.1 kHz): enough for a few cycles of the lowest note plus an FFT window.
+SCOPE_SIZE = 16384
 # Wet level relative to dry. A room boosts some pitches and cuts others, so
 # at full level a steady tone through the reverb averages ~3 dB louder than
 # dry; this brings the mix back to about the dry loudness with headroom.
@@ -230,6 +236,10 @@ class Theremin:
 
         self._sd = sd
         self._np = np
+        # Ring buffer of what was last sent to the speakers, for visualizers.
+        self._scope = np.zeros(SCOPE_SIZE, dtype=np.float32)
+        self._scope_pos = 0
+        self._scope_lock = threading.Lock()
         self._reverb = Reverb(np, sample_rate, self.reverb_decay_s)
         self._reverb_H = self._reverb.H
         if not start_stream:          # render() only, e.g. for tests
@@ -338,6 +348,36 @@ class Theremin:
             cur = self._locked_midi = nearest
         return math.log(440.0) + (cur - 69) * math.log(2.0) / 12.0
 
+    def current_pitch(self) -> float:
+        """Frequency (Hz) the voice is sounding right now: the glided pitch,
+        snapped if note lock is on, without vibrato."""
+        return math.exp(self._log_f)
+
+    def scope(self, n: int = SCOPE_SIZE):
+        """Copy of the newest `n` output samples (oldest first), or None
+        without numpy. Stays silent while no audio stream is running."""
+        np = self._np
+        if np is None:
+            return None
+        n = max(1, min(int(n), SCOPE_SIZE))
+        with self._scope_lock:
+            p = self._scope_pos
+            buf = np.concatenate([self._scope[p:], self._scope[:p]])
+        return buf[-n:]
+
+    def _scope_write(self, out) -> None:
+        n = len(out)
+        with self._scope_lock:
+            if n >= SCOPE_SIZE:
+                self._scope[:] = out[-SCOPE_SIZE:]
+                self._scope_pos = 0
+                return
+            p = self._scope_pos
+            k = min(n, SCOPE_SIZE - p)
+            self._scope[p:p + k] = out[:k]
+            self._scope[:n - k] = out[k:]
+            self._scope_pos = (p + n) % SCOPE_SIZE
+
     def snapshot(self) -> tuple[float, float, bool]:
         with self._lock:
             return (self.pitch, self.volume, self.on)
@@ -422,7 +462,9 @@ class Theremin:
         # Equal-power crossfade keeps the overall level steady as mix moves.
         out = (math.cos(mix * math.pi / 2) * dry
                + math.sin(mix * math.pi / 2) * REVERB_WET_GAIN * wet)
-        return np.clip(out, -1.0, 1.0)
+        out = np.clip(out, -1.0, 1.0)
+        self._scope_write(out)
+        return out
 
     # ---- sounddevice callback (runs on the audio thread) ----
 

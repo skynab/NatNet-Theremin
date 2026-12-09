@@ -27,6 +27,9 @@ Run it:
     python3 theremin_client.py --server 192.168.1.20 --client 192.168.1.30
     python3 theremin_client.py --pitch-rb 1 --volume-rb 2
 
+Press "Visualizer" to pop out a window showing the sound wave (F11 there
+for full screen).
+
 Sound needs sounddevice + numpy (pip install -r requirements.txt); without
 them the UI still works and shows a NO SOUND banner.
 """
@@ -42,6 +45,7 @@ from typing import NamedTuple
 
 from natnet import NatNetClient
 from theremin import NOTE_NAMES, SCALES, Theremin
+from visualizer import Visualizer
 
 # 220 Hz (A3) floor: pure sine tones much lower than this are hard to hear on
 # laptop speakers and headphones at normal volume.
@@ -181,6 +185,7 @@ class ThereminClient:
         self.key_v       = tk.StringVar(value=args.key)
         self.note_v      = tk.StringVar(value="")
         self.therm_status_v = tk.StringVar()
+        self._viz: "Visualizer | None" = None
         self.theremin.set(pitch=self.pitch_v.get(), volume=self.volume_v.get())
 
         root.title("NatNet theremin client")
@@ -192,6 +197,8 @@ class ThereminClient:
                   "info" if self.theremin.available else "err")
         if args.connect:
             self._connect()
+        if args.visualizer:
+            self.root.after(200, self._open_visualizer)
         self._tick()
 
     # ---- UI construction --------------------------------------------------
@@ -258,6 +265,10 @@ class ThereminClient:
         tk.Button(ctl, text="Test Sound (1s)", command=self._test_sound,
                   state=("normal" if self.theremin.available else "disabled")
                   ).pack(side="left", padx=6)
+        tk.Button(ctl, text="Visualizer ⧉", command=self._open_visualizer
+                  ).pack(side="left")
+        tk.Label(ctl, text="(F11 in it = full screen)", fg="#666"
+                 ).pack(side="left", padx=6)
         tk.Label(th, textvariable=self.therm_status_v, font=("Courier", 10),
                  fg="#444", anchor="w").pack(fill="x")
 
@@ -633,6 +644,17 @@ class ThereminClient:
                               on=self.on_v.get())
         self.root.after(1000, restore)
 
+    def _open_visualizer(self) -> None:
+        """Pop out the waveform window, or bring it forward if it's open."""
+        if self._viz is not None:
+            self._viz.lift()
+            return
+
+        def closed():
+            self._viz = None
+        self._viz = Visualizer(self.root, self.theremin, on_close=closed)
+        self._log("[viz] visualizer open: F11 or double-click for full screen", "ok")
+
     def _refresh_therm_status(self) -> None:
         if not hasattr(self, "on_v"):
             return
@@ -661,6 +683,8 @@ class ThereminClient:
 
     def _close(self) -> None:
         self.running = False
+        if self._viz is not None:
+            self._viz.close()
         if getattr(self, "_after_id", None):
             self.root.after_cancel(self._after_id)
         client, self._nn = self._nn, None
@@ -724,6 +748,8 @@ def main() -> None:
                    help="Scale the note lock uses (experimental; default: all notes)")
     p.add_argument("--key", default="C", choices=list(NOTE_NAMES),
                    help="Root note of --scale (default: C)")
+    p.add_argument("--visualizer", action="store_true",
+                   help="Open the waveform visualizer window on startup")
     p.add_argument("--no-connect", dest="connect", action="store_false",
                    help="Don't connect on startup; press Connect in the UI")
     args = p.parse_args()

@@ -37,6 +37,7 @@ the same way.
 ├── natnet_server.py     # NatNet 4.5 server (Tkinter UI, or --headless) [EULA]
 ├── theremin_client.py   # NatNet client + theremin (Tkinter UI)
 ├── theremin.py          # sine-wave synth (sounddevice, silent fallback)
+├── visualizer.py        # popout sound-wave window (oscilloscope + spectrum)
 ├── requirements.txt     # sounddevice + numpy, for audio only
 ├── License/
 │   ├── License_OptiTrack_Plugin.pdf   # OptiTrack Plugins EULA (NatNet SDK)
@@ -61,6 +62,9 @@ python3 theremin_client.py          # terminal 2: connects right away
 In the client, press **Theremin: ON**. The server's default *Animate* mode
 sweeps the rigid bodies so you hear pitch and volume move. Switch the server
 to *Manual* and drag the X / Y / Z sliders to play it by hand.
+
+Press **Visualizer** to pop out a window that draws the sound wave as it
+plays (or start the client with `--visualizer`). See [Visualizer](#visualizer).
 
 To play with two hands, set the client's **Volume → Rigid body** to `2`
 (or start it with `--pitch-rb 1 --volume-rb 2`). Pitch then follows
@@ -170,6 +174,34 @@ e.g. `--glide 120 --brightness 0.8 --vibrato-depth 25 --reverb-mix 0.4
 The reverb convolves the voice with a synthetic room response (decaying,
 darkening noise) using partitioned FFT convolution, so it needs only numpy.
 A 6 s tail uses roughly a tenth of one CPU core's real-time budget.
+
+## Visualizer
+
+**Visualizer** in the client's Theremin panel opens a separate window that
+shows exactly what the synth is sending to the speakers, about 60 times a
+second:
+
+* **Waveform** (oscilloscope): triggered on a rising zero crossing so a held
+  note stands still, and zoomed to the current pitch so it always shows the
+  same number of cycles. Its height is the real output level, so volume
+  swells show, and its colour runs from blue (low notes) to red (high notes).
+* **Spectrum** along the bottom, on a log frequency axis: the fundamental,
+  the harmonics that **Brightness** adds, and the reverb's spread.
+* The current note, frequency (with cents off the nearest note when note lock
+  is off) and volume.
+
+| Key                     | Action                       |
+|-------------------------|------------------------------|
+| **F11** / double-click  | Toggle full screen           |
+| **Esc**                 | Leave full screen            |
+| **S**                   | Show / hide the spectrum     |
+| **H**                   | Show / hide the text         |
+| **+** / **−**           | More / fewer cycles on screen |
+| **Q**                   | Close the visualizer         |
+
+Full screen fills the monitor the window is on, so drag it to a projector or
+second display first. The visualizer needs an audio stream (sounddevice +
+numpy); without one it says why instead of drawing.
 
 ## What the server streams
 
